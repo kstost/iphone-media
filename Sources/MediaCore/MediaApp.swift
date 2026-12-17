@@ -1,0 +1,607 @@
+import Foundation
+
+public struct CommandOptions: Sendable {
+    public var command: String
+    public var device: String?
+    public var dest: String?
+    public var runID: String?
+    public var json = false
+    public var dryRun = false
+    public var discoveryTimeout: TimeInterval = 30
+    public var sessionTimeout: TimeInterval = 60
+    public var catalogTimeout: TimeInterval = 900
+    /// plan/list/copy/move에서 일부만 선택. delete/resume은 기존 run의 범위를 그대로 사용한다.
+    public var filter = GroupFilter()
+    /// move: 그룹마다 복사→확인→삭제를 바로 진행(--auto-delete 필요).
+    public var each = false
+    /// 원본 확인에 fingerprint를 쓰지 않고 항상 전체 재읽기(SHA-256).
+    public var fullVerify = false
+    /// 원본 재읽기(V3) 없이 전송 검증(V2)만으로 삭제.
+    public var trustTransfer = false
+    /// move/delete: 장치 끝 4자리. 지정하면 확인 문구 입력 없이 삭제한다(나머지 검증은 동일).
+    public var autoDeleteDeviceID: String?
+
+    public init(command: String) { self.command = command }
+}
+
+/// 명령 실행기. 장치 공급자·승인 입력·출력을 주입받아 테스트 가능하게 한다.
+@MainActor
+public final class MediaApp {
+    let provider: DeviceProvider
+    let confirmer: Confirmer
+    let output: Output
+    let cancel: CancellationFlag
+    public var timeZone = TimeZone.current
+    /// 테스트에서 삭제 후 대기 시간을 줄이기 위한 값.
+    public var postDeleteSettle: TimeInterval = 1.0
+    /// 세션 열기가 잠김으로 실패할 때 잠금 해제를 기다리는 최대 시간과 재시도 간격.
+    public var unlockWait: TimeInterval = 180
+    public var unlockRetryInterval: TimeInterval = 3
+    private var openSessions: [CameraSession] = []
+
+    public init(provider: DeviceProvider, confirmer: Confirmer, output: Output, cancel: CancellationFlag) {
+        self.provider = provider
+        self.confirmer = confirmer
+        self.output = output
+        self.cancel = cancel
+    }
+
+    public func run(_ o: CommandOptions) async -> ExitCode {
+        let code: ExitCode
+        do {
+            code = try await dispatch(o)
+        } catch let e as MediaError {
+            output.info("Error: \(e)")
+            code = e.exitCode
+        } catch let e as FSError {
+            output.info("Error: \(e)")
+            code = .destination
+        } catch {
+            output.info("Error: \(error)")
+            code = .transfer
+        }
+        for s in openSessions { await s.close() }
+        openSessions.removeAll()
+        provider.shutdown()
+        return code
+    }
+
+    private func dispatch(_ o: CommandOptions) async throws -> ExitCode {
+        if !o.filter.isEmpty {
+            if ["verify", "delete", "resume"].contains(o.command) {
+                throw MediaError.usage("Selection options (--max-size/--since/--before/--folder/--limit/--ext/--screen-recordings/--smallest-first) can only be used with list/plan/copy/move")
+            }
+            filterNote = "\nSelection filters: processing a subset only"
+            output.info("Selection filters applied: only matching groups will be processed.")
+        }
+        switch o.command {
+        case "devices": return try await devices(o)
+        case "list": return try await list(o)
+        case "plan": return try await plan(o)
+        case "copy": return try await copyOrMove(o, move: false)
+        case "move": return try await copyOrMove(o, move: true)
+        case "verify": return try verify(o)
+        case "delete": return try await deleteFromRun(o)
+        case "resume": return try await resume(o)
+        default: throw MediaError.usage("Unknown command: \(o.command)")
+        }
+    }
+
+    // MARK: - 장치/세션
+
+    static func selectDevice(_ selector: String?, _ devices: [DeviceInfo], allowImplicit: Bool) throws -> DeviceInfo {
+        guard !devices.isEmpty else {
+            throw MediaError.device("No iPhone/camera connected. Check the USB cable, unlock the device, and approve 'Trust This Computer'.")
+        }
+        guard let selector, !selector.isEmpty else {
+            if allowImplicit && devices.count == 1 { return devices[0] }
+            throw MediaError.usage("Specify --device <ID>. Run 'iphone-media devices' to see device IDs.")
+        }
+        let sel = selector.lowercased()
+        let matches = devices.filter {
+            $0.deviceKey == sel || (sel.count >= 4 && $0.deviceKey.hasPrefix(sel))
+                || $0.rawID == selector || $0.name == selector
+        }
+        if matches.count == 1 { return matches[0] }
+        if matches.isEmpty { throw MediaError.device("Specified device not found: \(selector)") }
+        throw MediaError.usage("Multiple devices match the specified value: \(selector)")
+    }
+
+    private func authorize(control: Bool) async throws -> AuthorizationState {
+        let auth = try await provider.requestAuthorization(control: control)
+        guard auth.contents.permitsAccess else {
+            throw MediaError.authorization("No media access permission (\(auth.contents.rawValue)). Allow it in System Settings > Privacy & Security. sudo does not bypass this.")
+        }
+        if control && !auth.control.permitsAccess {
+            output.info("Warning: device control permission not granted (\(auth.control.rawValue)). Deletion is blocked.")
+        }
+        return auth.control
+    }
+
+    private func openDevice(selector: String?, requiredKey: String? = nil, control: Bool,
+                            timeouts o: CommandOptions) async throws -> (CameraSession, [SourceFile], AuthorizationState) {
+        let controlAuth = try await authorize(control: control)
+        output.info("Searching for devices…")
+        let devices = try await provider.discover(timeout: o.discoveryTimeout)
+        var device: DeviceInfo
+        if let requiredKey {
+            device = try Self.selectDevice(selector ?? requiredKey, devices, allowImplicit: false)
+            guard device.deviceKey == requiredKey else {
+                throw MediaError.device("Specified device does not match this run's device (recorded: \(requiredKey), current: \(device.deviceKey))")
+            }
+        } else {
+            device = try Self.selectDevice(selector, devices, allowImplicit: !control)
+        }
+        output.info("Device: \(device.name) [\(device.deviceKey)] opening session…")
+        let session = try await openSessionWaitingForUnlock(deviceKey: device.deviceKey, timeout: o.sessionTimeout)
+        openSessions.append(session)
+        output.info("Loading catalog… (waiting for completion event)")
+        let files = try await session.loadCatalog(timeout: o.catalogTimeout, certify: control) { [output] message in
+            output.info(message)
+        }
+        if session.isAccessRestricted {
+            throw MediaError.device("iPhone is locked or access is restricted. Unlock it and run again.")
+        }
+        output.info("\(files.count) files exposed over USB (may differ from the item count in the Photos app)")
+        return (session, files, controlAuth)
+    }
+
+    /// 이전 세션이 끝난 뒤 iOS가 미디어 접근을 다시 잠그는 경우가 있다.
+    /// 잠김 오류면 안내 후 잠금 해제를 기다리며 다시 시도한다(케이블 재연결 불필요).
+    private func openSessionWaitingForUnlock(deviceKey: String, timeout: TimeInterval) async throws -> CameraSession {
+        let deadline = Date().addingTimeInterval(unlockWait)
+        var announced = false
+        while true {
+            do {
+                return try await provider.openSession(deviceKey: deviceKey, timeout: timeout)
+            } catch MediaError.locked(let message) {
+                guard Date() < deadline else {
+                    throw MediaError.locked("\(message) — waited \(Int(unlockWait))s for unlock, but access was not granted. Try reconnecting the cable.")
+                }
+                if cancel.isCancelled { throw MediaError.cancelled }
+                if !announced {
+                    output.info("iPhone has locked access. Turn the iPhone screen off and on again, then unlock it. Waiting up to \(Int(unlockWait))s…")
+                    announced = true
+                }
+                try await Task.sleep(nanoseconds: UInt64(unlockRetryInterval * 1_000_000_000))
+            }
+        }
+    }
+
+    // MARK: - devices / list / plan
+
+    private func devices(_ o: CommandOptions) async throws -> ExitCode {
+        _ = try await authorize(control: false)
+        let devs = try await provider.discover(timeout: o.discoveryTimeout)
+        if o.json {
+            output.result(Format.jsonString(devs))
+        } else if devs.isEmpty {
+            output.result("No connected devices")
+        } else {
+            for d in devs {
+                let kind = [d.productKind, d.transport].compactMap { $0 }.joined(separator: ", ")
+                output.result("\(d.deviceKey)  \(d.name)\(kind.isEmpty ? "" : "  (\(kind))")\(d.hasStableID ? "" : "  [unstable identifier: deletion not allowed]")")
+            }
+        }
+        return .success
+    }
+
+    private func list(_ o: CommandOptions) async throws -> ExitCode {
+        let (session, files, _) = try await openDevice(selector: o.device, control: false, timeouts: o)
+        let groups = o.filter.apply(MediaCatalog.group(files))
+        if o.json {
+            struct ListOutput: Encodable {
+                let device: DeviceInfo
+                let fileCount: Int
+                let groupCount: Int
+                let note: String
+                let groups: [MediaGroup]
+            }
+            output.result(Format.jsonString(ListOutput(
+                device: session.device, fileCount: files.count, groupCount: groups.count,
+                note: "Based on files exposed over USB; may differ from the asset count in the Photos app", groups: groups)))
+        } else {
+            for g in groups {
+                let flag = g.deleteBlockedReasons.isEmpty ? "" : "  [deletion blocked: \(g.deleteBlockedReasons.joined(separator: "; "))]"
+                output.result("\(g.id)\(flag)")
+                for m in g.members {
+                    let date = m.creationDate.map { ISO8601DateFormatter().string(from: $0) } ?? "no date"
+                    output.result("    \((m.folderPath + [m.name]).joined(separator: "/"))  \(Format.bytes(m.size))  \(date)\(m.isSidecarOnly ? "  (sidecar)" : "")")
+                }
+            }
+            output.result("\(files.count) files, \(groups.count) related groups — covers only what is exposed over USB and may not match the item count in the Photos app.")
+        }
+        return .success
+    }
+
+    private func existingAncestor(_ path: String) throws -> URL {
+        try VolumeGuard.checkMount(path)
+        var p = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL
+        while !FileManager.default.fileExists(atPath: p.path) && p.path != "/" { p.deleteLastPathComponent() }
+        return try VolumeGuard.prepareRoot(p.path, create: false)
+    }
+
+    private func plan(_ o: CommandOptions) async throws -> ExitCode {
+        guard let dest = o.dest else { throw MediaError.usage("--dest is required") }
+        let probe = try existingAncestor(dest)
+        let (session, files, _) = try await openDevice(selector: o.device, control: false, timeouts: o)
+        let plan = TransferPlanner.makePlan(device: session.device, files: files, timeZone: timeZone, filter: o.filter)
+        printPlan(plan, probeRoot: probe, destRoot: FileManager.default.fileExists(atPath: dest) ? (try? VolumeGuard.prepareRoot(dest, create: false)) : nil, json: o.json)
+        return .success
+    }
+
+    private var filterNote = ""
+
+    private func printPlan(_ plan: TransferPlan, probeRoot: URL, destRoot: URL?, json: Bool) {
+        let fs = VolumeGuard.fileSystemName(probeRoot.path)
+        let avail = VolumeGuard.availableBytes(probeRoot)
+        let limit = VolumeGuard.maxFileSize(fileSystem: fs)
+        var existing = 0
+        if let destRoot {
+            for f in plan.files {
+                if let u = try? Posix.resolveInside(root: destRoot, relative: f.relativePath),
+                   FileManager.default.fileExists(atPath: u.path) { existing += 1 }
+            }
+        }
+        let blocked = plan.groups.filter { !$0.deleteBlockedReasons.isEmpty }
+        if json {
+            struct PlanOutput: Encodable {
+                let plan: TransferPlan
+                let totalKnownBytes: Int64
+                let unknownSizeCount: Int
+                let availableBytes: Int64?
+                let fileSystem: String?
+                let existingAtDestination: Int
+                let deleteBlockedGroups: Int
+            }
+            output.result(Format.jsonString(PlanOutput(plan: plan, totalKnownBytes: plan.totalKnownBytes,
+                                                       unknownSizeCount: plan.unknownSizeCount, availableBytes: avail,
+                                                       fileSystem: fs, existingAtDestination: existing,
+                                                       deleteBlockedGroups: blocked.count)))
+            return
+        }
+        output.result("""
+        Device: \(plan.device.name) [\(plan.device.deviceKey)]\(filterNote)
+        To copy: \(plan.files.count) files / \(plan.groups.count) groups
+        Estimated size: \(Format.bytes(plan.totalKnownBytes))\(plan.unknownSizeCount > 0 ? " + \(plan.unknownSizeCount) of unknown size" : "")
+        Destination free space: \(Format.bytes(avail)) (file system: \(fs ?? "?"))
+        Paths already at destination: \(existing) (accepted only if contents match when copied)
+        Deletion-blocked groups: \(blocked.count)
+        """)
+        for g in blocked.prefix(20) { output.result("  \(g.id): \(g.deleteBlockedReasons.joined(separator: "; "))") }
+        if let limit, plan.largestFile > limit {
+            output.result("Warning: this file system cannot store files of 4 GiB or larger. Use an APFS/exFAT volume.")
+        }
+        if let avail, avail < plan.totalKnownBytes { output.result("Warning: not enough free space.") }
+        output.result("Possibly excluded: originals stored only in iCloud, hidden/locked albums, etc. may not appear in the USB listing.")
+    }
+
+    // MARK: - copy / move
+
+    private func checkSpace(_ plan: TransferPlan, root: URL, volume: VolumeIdentity) throws {
+        if let limit = VolumeGuard.maxFileSize(fileSystem: volume.fileSystem), plan.largestFile > limit {
+            throw MediaError.destination("Destination file system (\(volume.fileSystem ?? "?")) does not support files of 4 GiB or larger")
+        }
+        var needed: Int64 = 0
+        for f in plan.files {
+            if let u = try? Posix.resolveInside(root: root, relative: f.relativePath),
+               FileManager.default.fileExists(atPath: u.path) { continue }
+            needed += f.expectedBytes ?? 0
+        }
+        if let avail = VolumeGuard.availableBytes(root) {
+            let margin = max(needed / 50, 256 * 1024 * 1024)
+            if avail < needed + margin {
+                throw MediaError.destination("Not enough free space: about \(Format.bytes(needed + margin)) needed, \(Format.bytes(avail)) available")
+            }
+        }
+    }
+
+    private func copyOrMove(_ o: CommandOptions, move: Bool) async throws -> ExitCode {
+        guard let dest = o.dest else { throw MediaError.usage("--dest is required") }
+        if move && (o.device ?? "").isEmpty { throw MediaError.usage("move requires --device") }
+
+        if move && o.dryRun {
+            let probe = try existingAncestor(dest)
+            let (session, files, control) = try await openDevice(selector: o.device, control: true, timeouts: o)
+            let plan = TransferPlanner.makePlan(device: session.device, files: files, timeZone: timeZone, filter: o.filter)
+            printPlan(plan, probeRoot: probe, destRoot: FileManager.default.fileExists(atPath: dest) ? (try? VolumeGuard.prepareRoot(dest, create: false)) : nil, json: o.json)
+            let deletable = plan.groups.filter { $0.deleteBlockedReasons.isEmpty }
+            output.info("dry-run: no downloads or deletions were performed.")
+            output.info("If copy and verification all succeed, up to \(deletable.reduce(0) { $0 + $1.recordIDs.count }) files (\(deletable.count) groups) become deletion candidates. Actual candidates are determined by the backup hashes and the iPhone source re-verification (V3).")
+            if !session.canDeleteFiles { output.info("Note: this device does not support file deletion.") }
+            if !control.permitsAccess { output.info("Note: deletion is blocked because device control permission is missing.") }
+            if !session.device.hasStableID { output.info("Note: deletion is blocked because the device identifier is unstable.") }
+            return .success
+        }
+
+        let root = try VolumeGuard.prepareRoot(dest, create: true)
+        try ManifestStore.prepareMetaDirs(root: root)
+        let lock = try FileLock(url: ManifestStore.metaDir(root).appendingPathComponent("lock"), exclusive: true)
+        defer { withExtendedLifetime(lock) {} }
+        let volume = try VolumeGuard.identify(root)
+
+        let (session, files, control) = try await openDevice(selector: o.device, control: move, timeouts: o)
+        let plan = TransferPlanner.makePlan(device: session.device, files: files, timeZone: timeZone, filter: o.filter)
+        try checkSpace(plan, root: root, volume: volume)
+
+        let runID = ManifestStore.newRunID()
+        let records = plan.files.map { MediaRecord(planned: $0, deviceKey: session.device.deviceKey, session: session.generation) }
+        let manifest = RunManifest(
+            schemaVersion: RunManifest.currentSchema, runID: runID, command: move ? "move" : "copy",
+            createdAt: Date(), updatedAt: Date(), device: session.device, destRoot: root.path, volume: volume,
+            timeZoneID: plan.timeZoneID, planHash: plan.planHash, records: records,
+            groups: plan.groups.map { GroupRecord(id: $0.id, recordIDs: $0.recordIDs, deleteBlockedReasons: $0.deleteBlockedReasons) },
+            approvals: [], lastEventSeq: 0)
+        let store = try ManifestStore.create(root: root, manifest: manifest)
+        output.info("Run ID: \(runID)")
+        let ctx = RunContext(root: root, store: store, volume: volume, output: output, cancel: cancel)
+        let mapping = Dictionary(uniqueKeysWithValues: plan.files.map { ($0.recordID, $0.handle) })
+
+        if move && o.each && !session.catalogCertified {
+            output.info("--each: iPhone catalog completeness could not be confirmed; copying everything without deleting.")
+        }
+        if move && o.each && session.catalogCertified {
+            return await runEach(o, plan: plan, mapping: mapping, session: session, ctx: ctx, control: control, runID: runID, root: root)
+        }
+        let engine = TransferEngine(session: session, context: ctx)
+        let (copySummary, fatal) = await engine.copy(recordIDs: plan.files.map(\.recordID), mapping: mapping)
+        var deleteSummary: DeleteSummary?
+        var code: ExitCode = .success
+        var reason: String?
+        if let fatal {
+            code = fatal.exitCode
+            reason = fatal.description
+        } else if copySummary.failed > 0 {
+            code = .transfer
+            reason = move ? "Some items failed to copy; no deletions were performed" : "Some files failed to copy"
+        } else if move && plan.unknownSizeCount > 0 {
+            code = .deletion
+            reason = "Deletion mode stopped because some items have unknown size (copy completed)"
+        } else if move {
+            let del = DeleteEngine(session: session, context: ctx, confirmer: confirmer,
+                                   controlAuthorization: control, command: "move")
+            del.postDeleteSettle = postDeleteSettle
+            del.autoDeleteDeviceID = o.autoDeleteDeviceID
+            del.preferFingerprint = !o.fullVerify
+        del.trustTransfer = o.trustTransfer
+            let (ds, derr) = await del.run(mapping: mapping, dryRun: false)
+            deleteSummary = ds
+            if let derr { code = derr.exitCode; reason = derr.description }
+        }
+        emitSummary(runID: runID, root: root, copy: copySummary, delete: deleteSummary, reason: reason, json: o.json)
+        return code
+    }
+
+    /// --each: 그룹마다 복사→백업 재해시→원본 확인→구성 확인→삭제를 끝내고 다음 그룹으로 간다.
+    /// 어떤 그룹이든 복사 실패·검증 불일치·삭제 이상이 생기면 그 자리에서 전체를 멈춘다.
+    private func runEach(_ o: CommandOptions, plan: TransferPlan, mapping: [String: String], session: CameraSession,
+                         ctx: RunContext, control: AuthorizationState, runID: String, root: URL) async -> ExitCode {
+        let engine = TransferEngine(session: session, context: ctx)
+        let del = DeleteEngine(session: session, context: ctx, confirmer: confirmer,
+                               controlAuthorization: control, command: "move --each")
+        del.incremental = true
+        del.postDeleteSettle = 0
+        del.autoDeleteDeviceID = o.autoDeleteDeviceID
+        del.preferFingerprint = !o.fullVerify
+        del.trustTransfer = o.trustTransfer
+
+        var copyTotal = CopySummary()
+        copyTotal.planned = plan.files.count
+        var delTotal = DeleteSummary()
+        var code: ExitCode = .success
+        var reason: String?
+        let started = Date()
+
+        for (i, g) in plan.groups.enumerated() {
+            if cancel.isCancelled { code = .interrupted; reason = "Cancelled by user"; break }
+            output.info("[Group \(i + 1)/\(plan.groups.count)] \(g.id)")
+            let (cs, fatal) = await engine.copy(recordIDs: g.recordIDs, mapping: mapping, checkpointAtEnd: false)
+            copyTotal.committed += cs.committed
+            copyTotal.alreadyCommitted += cs.alreadyCommitted
+            copyTotal.failed += cs.failed
+            copyTotal.renamedByDevice += cs.renamedByDevice
+            copyTotal.bytesCopied += cs.bytesCopied
+            if let fatal { code = fatal.exitCode; reason = fatal.description; break }
+            if cs.failed > 0 {
+                code = .transfer
+                reason = "Group \(g.id) failed to copy — stopping further processing (earlier groups are already backed up and deleted)"
+                break
+            }
+            let (ds, derr) = await del.run(mapping: mapping, dryRun: false, onlyGroups: [g.id])
+            delTotal.candidateFiles += ds.candidateFiles
+            delTotal.candidateGroups += ds.candidateGroups
+            delTotal.blocked += ds.blocked
+            delTotal.deletedFiles += ds.deletedFiles
+            delTotal.failedFiles += ds.failedFiles
+            delTotal.unknownFiles += ds.unknownFiles
+            delTotal.groupsDeleted += ds.groupsDeleted
+            delTotal.approved = delTotal.approved || ds.approved
+            if let derr {
+                // 이 그룹만 차단된 경우(관계 불명확 등)는 원본을 남기고 계속한다.
+                let onlyBlocked = ds.candidateGroups == 0 && !ds.blocked.isEmpty && ds.stopReason == "No deletion candidates"
+                    || (ds.groupsSkippedAfterApproval > 0 && ds.stopReason == nil)
+                if onlyBlocked { continue }
+                code = derr.exitCode
+                reason = derr.description
+                break
+            }
+        }
+        copyTotal.notAttempted = plan.files.count - copyTotal.committed - copyTotal.alreadyCommitted - copyTotal.failed
+        delTotal.stopReason = reason
+        do { try ctx.store.checkpoint(full: true) } catch {
+            if code == .success { code = .destination; reason = "Failed to save manifest: \(error)" }
+        }
+        output.info("Total time: \(Format.seconds(Date().timeIntervalSince(started)))")
+        emitSummary(runID: runID, root: root, copy: copyTotal, delete: delTotal, reason: reason, json: o.json)
+        return code
+    }
+
+    // MARK: - verify
+
+    public struct VerifyReport: Codable {
+        public var checked = 0
+        public var ok = 0
+        public var mismatched: [String] = []
+        public var missing: [String] = []
+        public var notCommitted = 0
+    }
+
+    private func verify(_ o: CommandOptions) throws -> ExitCode {
+        guard let dest = o.dest, let runID = o.runID else { throw MediaError.usage("--dest and --run are required") }
+        let root = try VolumeGuard.prepareRoot(dest, create: false)
+        try requireMetaDir(root)
+        let lock = try FileLock(url: ManifestStore.metaDir(root).appendingPathComponent("lock"), exclusive: false)
+        defer { withExtendedLifetime(lock) {} }
+        let store = try openStore(root: root, runID: runID)
+        try VolumeGuard.check(root, expected: store.manifest.volume)
+
+        var report = VerifyReport()
+        for r in store.manifest.records {
+            guard let rel = r.relativePath, let digest = r.digest,
+                  [.verified, .committed].contains(r.state) || r.state.isDeletePhase else {
+                report.notCommitted += 1
+                continue
+            }
+            if cancel.isCancelled { throw MediaError.cancelled }
+            report.checked += 1
+            let url = try Posix.resolveInside(root: root, relative: rel)
+            do {
+                let d = try IntegrityVerifier.digestFile(at: url, expectedBytes: digest.bytes)
+                if d == digest { report.ok += 1 } else { report.mismatched.append(rel) }
+            } catch {
+                if Posix.lstatInfo(url.path) == nil { report.missing.append(rel) } else { report.mismatched.append("\(rel): \(error)") }
+            }
+        }
+        try? store.note("verify", "checked=\(report.checked) ok=\(report.ok) mismatched=\(report.mismatched.count) missing=\(report.missing.count)")
+        if o.json {
+            output.result(Format.jsonString(report))
+        } else {
+            output.result("Checked \(report.checked): match \(report.ok), mismatch \(report.mismatched.count), missing \(report.missing.count), uncommitted records \(report.notCommitted)")
+            for m in report.mismatched { output.result("  Mismatch: \(m)") }
+            for m in report.missing { output.result("  Missing: \(m)") }
+        }
+        return report.mismatched.isEmpty && report.missing.isEmpty ? .success : .transfer
+    }
+
+    private func requireMetaDir(_ root: URL) throws {
+        guard let st = Posix.lstatInfo(ManifestStore.metaDir(root).path), Posix.isDirectory(st.st_mode) else {
+            throw MediaError.destination("No iphone-media run records (.iphone-media) at this path: \(root.path)")
+        }
+    }
+
+    private func openStore(root: URL, runID: String) throws -> ManifestStore {
+        do { return try ManifestStore.open(root: root, runID: runID) } catch {
+            let runs = ManifestStore.listRuns(root: root)
+            if !runs.isEmpty { output.info("Runs at this destination: \(runs.joined(separator: ", "))") }
+            throw error
+        }
+    }
+
+    // MARK: - delete / resume (기존 run 기반)
+
+    /// 현재 카탈로그로 계획을 다시 만들어 기록과 대응시킨다.
+    /// 보조 식별 정보(이름·크기·날짜, fingerprint)가 다르면 대응시키지 않는다.
+    /// 대응은 동일성의 증명이 아니며, 삭제 전에는 항상 V3 콘텐츠 검증을 다시 거친다.
+    func remap(store: ManifestStore, session: CameraReading, files: [SourceFile]) -> [String: String] {
+        let tz = TimeZone(identifier: store.manifest.timeZoneID) ?? timeZone
+        let plan = TransferPlanner.makePlan(device: session.device, files: files, timeZone: tz)
+        var mapping: [String: String] = [:]
+        for f in plan.files {
+            guard let r = store.record(f.recordID) else { continue }
+            if r.sourceIdentity != f.identityKey { continue }
+            if let a = r.sourceFingerprint, let b = f.fingerprint, a != b { continue }
+            mapping[f.recordID] = f.handle
+        }
+        let unmatched = store.manifest.records.filter { mapping[$0.id] == nil && $0.state != .deleted }.count
+        if unmatched > 0 { output.info("Records not matching the current catalog: \(unmatched) (these items will not be processed)") }
+        let newFiles = plan.files.filter { store.record($0.recordID) == nil }.count
+        if newFiles > 0 { output.info("Files newly visible since this run: \(newFiles) (not handled by this run)") }
+        return mapping
+    }
+
+    private func openExistingRun(_ o: CommandOptions) throws -> (URL, FileLock, ManifestStore) {
+        guard let dest = o.dest, let runID = o.runID else { throw MediaError.usage("--dest and --run are required") }
+        let root = try VolumeGuard.prepareRoot(dest, create: false)
+        try requireMetaDir(root)
+        let lock = try FileLock(url: ManifestStore.metaDir(root).appendingPathComponent("lock"), exclusive: true)
+        let store = try openStore(root: root, runID: runID)
+        try VolumeGuard.check(root, expected: store.manifest.volume)
+        return (root, lock, store)
+    }
+
+    private func deleteFromRun(_ o: CommandOptions) async throws -> ExitCode {
+        if (o.device ?? "").isEmpty { throw MediaError.usage("delete requires --device") }
+        let (root, lock, store) = try openExistingRun(o)
+        defer { withExtendedLifetime(lock) {} }
+        let (session, files, control) = try await openDevice(selector: o.device, requiredKey: store.manifest.device.deviceKey,
+                                                             control: true, timeouts: o)
+        let mapping = remap(store: store, session: session, files: files)
+        let ctx = RunContext(root: root, store: store, volume: store.manifest.volume, output: output, cancel: cancel)
+        let del = DeleteEngine(session: session, context: ctx, confirmer: confirmer,
+                               controlAuthorization: control, command: "delete")
+        del.postDeleteSettle = postDeleteSettle
+        del.autoDeleteDeviceID = o.autoDeleteDeviceID
+        del.preferFingerprint = !o.fullVerify
+        del.trustTransfer = o.trustTransfer
+        let (ds, derr) = await del.run(mapping: mapping, dryRun: o.dryRun)
+        emitSummary(runID: store.runID, root: root, copy: nil, delete: ds, reason: derr?.description, json: o.json)
+        return derr?.exitCode ?? .success
+    }
+
+    private func resume(_ o: CommandOptions) async throws -> ExitCode {
+        let (root, lock, store) = try openExistingRun(o)
+        defer { withExtendedLifetime(lock) {} }
+        // 이전 실행의 임시 파일은 재사용하지 않고 격리한다.
+        let ctx = RunContext(root: root, store: store, volume: store.manifest.volume, output: output, cancel: cancel)
+        let oldStaging = ManifestStore.metaDir(root).appendingPathComponent("staging/\(store.runID)")
+        ctx.quarantine(oldStaging, label: "resume-staging")
+
+        let pendingDeletes = store.manifest.records.filter { $0.state == .deleteRequested || $0.state == .deleteUnknown }
+        if !pendingDeletes.isEmpty {
+            output.info("\(pendingDeletes.count) items with unknown deletion result: they will not be deleted again automatically. Check whether the originals still exist using Image Capture or similar.")
+        }
+        let (session, files, _) = try await openDevice(selector: o.device, requiredKey: store.manifest.device.deviceKey,
+                                                       control: false, timeouts: o)
+        let mapping = remap(store: store, session: session, files: files)
+        let todo = store.manifest.records.filter {
+            [.discovered, .downloading, .staged, .verified, .copyFailed].contains($0.state)
+        }.map(\.id)
+        output.info("To resume: \(todo.count) files")
+        let engine = TransferEngine(session: session, context: ctx)
+        let (summary, fatal) = await engine.copy(recordIDs: todo, mapping: mapping)
+        let reason = fatal?.description ?? (summary.failed > 0 ? "Some files failed to copy" : nil)
+        emitSummary(runID: store.runID, root: root, copy: summary, delete: nil, reason: reason, json: o.json)
+        if let fatal { return fatal.exitCode }
+        return summary.failed > 0 ? .transfer : .success
+    }
+
+    // MARK: - 요약
+
+    private func emitSummary(runID: String, root: URL, copy: CopySummary?, delete: DeleteSummary?, reason: String?, json: Bool) {
+        if json {
+            struct Out: Encodable {
+                let runID: String
+                let destination: String
+                let copy: CopySummary?
+                let delete: DeleteSummary?
+                let stopReason: String?
+            }
+            output.result(Format.jsonString(Out(runID: runID, destination: root.path, copy: copy, delete: delete, stopReason: reason)))
+            return
+        }
+        var lines = ["Run ID: \(runID)", "Destination: \(root.path)"]
+        if let c = copy {
+            lines.append("Copy: planned \(c.planned), committed \(c.committed), previously committed \(c.alreadyCommitted), failed \(c.failed), not attempted \(c.notAttempted), renamed by device \(c.renamedByDevice), \(Format.bytes(c.bytesCopied))")
+        }
+        if let d = delete {
+            let kept = d.blocked.count
+            lines.append("Delete: candidates \(d.candidateFiles) files/\(d.candidateGroups) groups, succeeded \(d.deletedFiles), failed \(d.failedFiles), unknown \(d.unknownFiles), groups kept on device \(kept)\(d.dryRun ? " (dry-run)" : "")")
+            if d.deletedFiles > 0 {
+                lines.append("Deletions confirmed by removal events: \(d.removalEventsConfirmed)/\(d.deletedFiles)")
+            }
+        }
+        if let reason { lines.append("Stopped/attention: \(reason)") }
+        lines.append("File counts may not match the item count in the Photos app.")
+        output.result(lines.joined(separator: "\n"))
+    }
+}

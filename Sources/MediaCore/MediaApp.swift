@@ -119,7 +119,7 @@ public final class MediaApp {
     }
 
     private func openDevice(selector: String?, requiredKey: String? = nil, control: Bool,
-                            timeouts o: CommandOptions) async throws -> (CameraSession, [SourceFile], AuthorizationState) {
+                            earlyCopy: Bool = false, timeouts o: CommandOptions) async throws -> (CameraSession, [SourceFile], AuthorizationState) {
         let controlAuth = try await authorize(control: control)
         output.info("Searching for devices…")
         let devices = try await provider.discover(timeout: o.discoveryTimeout)
@@ -135,6 +135,7 @@ public final class MediaApp {
         output.info("Device: \(device.name) [\(device.deviceKey)] opening session…")
         let session = try await openSessionWaitingForUnlock(deviceKey: device.deviceKey, timeout: o.sessionTimeout)
         openSessions.append(session)
+        (session as? DeferredCatalogCheck)?.allowEarlyCopy = earlyCopy
         output.info("Loading catalog… (waiting for completion event)")
         let files = try await session.loadCatalog(timeout: o.catalogTimeout, certify: control) { [output] message in
             output.info(message)
@@ -320,7 +321,7 @@ public final class MediaApp {
         defer { withExtendedLifetime(lock) {} }
         let volume = try VolumeGuard.identify(root)
 
-        let (session, files, control) = try await openDevice(selector: o.device, control: move, timeouts: o)
+        let (session, files, control) = try await openDevice(selector: o.device, control: move, earlyCopy: move, timeouts: o)
         let plan = TransferPlanner.makePlan(device: session.device, files: files, timeZone: timeZone, filter: o.filter)
         try checkSpace(plan, root: root, volume: volume)
 
@@ -337,10 +338,11 @@ public final class MediaApp {
         let ctx = RunContext(root: root, store: store, volume: volume, output: output, cancel: cancel)
         let mapping = Dictionary(uniqueKeysWithValues: plan.files.map { ($0.recordID, $0.handle) })
 
-        if move && o.each && !session.catalogCertified {
+        let pending = (session as? DeferredCatalogCheck)?.checkPending == true
+        if move && o.each && !session.catalogCertified && !pending {
             output.info("--each: iPhone catalog completeness could not be confirmed; copying everything without deleting.")
         }
-        if move && o.each && session.catalogCertified {
+        if move && o.each && (session.catalogCertified || pending) {
             return await runEach(o, plan: plan, mapping: mapping, session: session, ctx: ctx, control: control, runID: runID, root: root)
         }
         let engine = TransferEngine(session: session, context: ctx)
@@ -358,6 +360,7 @@ public final class MediaApp {
             code = .deletion
             reason = "Deletion mode stopped because some items have unknown size (copy completed)"
         } else if move {
+            await finishPendingCheck(session, o)
             let del = DeleteEngine(session: session, context: ctx, confirmer: confirmer,
                                    controlAuthorization: control, command: "move")
             del.postDeleteSettle = postDeleteSettle
@@ -370,6 +373,13 @@ public final class MediaApp {
         }
         emitSummary(runID: runID, root: root, copy: copySummary, delete: deleteSummary, reason: reason, json: o.json)
         return code
+    }
+
+    private func finishPendingCheck(_ session: CameraSession, _ o: CommandOptions) async {
+        guard let check = session as? DeferredCatalogCheck, check.checkPending else { return }
+        output.info("Checking full catalog before deletion…")
+        await check.finishCheck(timeout: o.catalogTimeout) { [output] message in output.info(message) }
+        output.info("Catalog: \(session.catalogCertificationNote)")
     }
 
     /// --each: 그룹마다 복사→백업 재해시→원본 확인→구성 확인→삭제를 끝내고 다음 그룹으로 간다.
@@ -406,6 +416,15 @@ public final class MediaApp {
                 code = .transfer
                 reason = "Group \(g.id) failed to copy — stopping further processing (earlier groups are already backed up and deleted)"
                 break
+            }
+            if i == 0 { await finishPendingCheck(session, o) }
+            guard session.catalogCertified else {
+                if reason == nil {
+                    reason = "Copy only: " + session.catalogCertificationNote
+                    output.info("Catalog verification failed; keeping originals and continuing copies.")
+                }
+                code = .deletion
+                continue
             }
             let (ds, derr) = await del.run(mapping: mapping, dryRun: false, onlyGroups: [g.id])
             delTotal.candidateFiles += ds.candidateFiles

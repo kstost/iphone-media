@@ -107,7 +107,26 @@ public final class ImageCaptureDeviceProvider: NSObject, DeviceProvider, ICDevic
 // MARK: - Session
 
 @MainActor
-final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCameraDeviceDelegate {
+final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCameraDeviceDelegate, DeferredCatalogCheck {
+    var allowEarlyCopy = false
+    private var pendingVersion: Int?
+    var checkPending: Bool { pendingVersion != nil }
+
+    func finishCheck(timeout: TimeInterval, progress: ((String) -> Void)?) async {
+        guard let version = pendingVersion else { return }
+        pendingVersion = nil
+        guard version == catalogVersion, isConnected, !isAccessRestricted else {
+            certification = .uncertified("Device or catalog changed during copy")
+            return
+        }
+        let result = await certifyCatalog(deadline: Date().addingTimeInterval(timeout),
+                                          certify: true, progress: progress)
+        guard version == catalogVersion, isConnected, !isAccessRestricted else {
+            certification = .uncertified("Device or catalog changed during verification")
+            return
+        }
+        certification = result
+    }
     let camera: ICCameraDevice
     let device: DeviceInfo
     let generation = UUID().uuidString.prefix(8).lowercased() + ""
@@ -198,13 +217,16 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
 
         // 완료 이벤트 이후에도 항목이 계속 추가될 수 있다. 시간 기준은 쓰지 않는다.
         // iPhone이 PTP로 보고한 객체 수만큼 모두 받았고 재조회 결과가 같을 때만 '완전'으로 인정한다.
-        // 인정되지 않으면 이번 세션에서는 삭제하지 않는다(복사만).
-        certification = await certifyCatalog(deadline: deadline, certify: certify, progress: progress)
-        switch certification {
-        case .certified(let n):
-            progress?("  Catalog completeness confirmed: all \(n) files reported by the iPhone were received with matching paths and sizes; re-query unchanged")
-        case .uncertified(let reason):
-            if certify { progress?("  Catalog completeness not confirmed (\(reason)) — this run will copy only and will not delete from the iPhone") }
+        // Matching handles permit planning and copying only. Never certify from counts or IDs.
+        pendingVersion = nil
+        certification = .uncertified("Detailed verification pending")
+        if certify && allowEarlyCopy, let handles = try? await deviceObjectHandles(),
+           CatalogScan.canPlan(handles, received: allReceivedItems().map(\.ptpObjectHandle)) {
+            pendingVersion = catalogVersion
+            progress?("  Catalog handles matched. Copying first; full verification required before deletion.")
+        } else {
+            certification = await certifyCatalog(deadline: deadline, certify: certify, progress: progress)
+            if certify { progress?("  Catalog: \(catalogCertificationNote)") }
         }
 
         guard let items = camera.mediaFiles else {
@@ -234,9 +256,9 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
     /// 시간·개수 추정을 쓰지 않으며, 대조가 성립하지 않으면 '미확인'(삭제 금지)으로 끝낸다.
     /// 삭제하지 않는 명령(certify=false): 수신 수가 보고 수에 이를 때까지만 기다린다(복사 범위용).
     private func certifyCatalog(deadline: Date, certify: Bool, progress: ((String) -> Void)?) async -> Certification {
-        var infos: [UInt32: PTPObjectInfo] = [:]
-        var previous: Set<UInt32>?
         while true {
+            guard !Task.isCancelled, Date() < deadline else { return .uncertified("Catalog deadline reached or cancelled") }
+            let version = catalogVersion
             let device: Set<UInt32>
             do { device = try await deviceObjectHandles() } catch {
                 return .uncertified("Failed to query iPhone object list: \(error)")
@@ -253,21 +275,24 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
                 return .uncertified("File-level reconciliation skipped (command does not delete)")
             }
 
-            // 새로 보이는 객체의 정보(폴더·파일명·크기)를 iPhone에서 직접 받는다.
-            for gone in Set(infos.keys).subtracting(device) { infos[gone] = nil }
-            let pending = device.subtracting(infos.keys).sorted()
             var lastReport = Date.distantPast
-            for (i, h) in pending.enumerated() {
-                guard isConnected else { return .uncertified("Disconnected") }
-                do { infos[h] = try await deviceObjectInfo(h) } catch {
-                    return .uncertified("Failed to query iPhone object info (handle \(h)): \(error)")
+            let infos: [UInt32: PTPObjectInfo]
+            do {
+                infos = try await CatalogScan.read(device, deadline: deadline) { h, count in
+                    guard self.isConnected, !self.isAccessRestricted else {
+                        throw MediaError.catalog("Disconnected or locked")
+                    }
+                    if Date().timeIntervalSince(lastReport) >= 5 {
+                        progress?("  Querying iPhone file info: \(count)/\(device.count)")
+                        lastReport = Date()
+                    }
+                    return try await self.deviceObjectInfo(h)
                 }
-                if Date().timeIntervalSince(lastReport) >= 5 {
-                    progress?("  Querying iPhone file info: \(i + 1)/\(pending.count)")
-                    lastReport = Date()
-                }
-            }
+            } catch { return .uncertified(String(describing: error)) }
             let (files, unresolved) = CatalogReconciler.deviceFiles(infos)
+            guard Set(files.map(\.path)).count == files.count else {
+                return .uncertified("Ambiguous duplicate PTP file paths")
+            }
             if !unresolved.isEmpty {
                 return .uncertified("\(unresolved.count) objects with unresolvable parent folder (e.g. \(unresolved.prefix(3).joined(separator: ", ")))")
             }
@@ -290,9 +315,15 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
                 }
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
-            if let previous, previous == device { return .certified(files.count) }
-            if let previous { progress?("  iPhone object list changed (\(previous.count) → \(device.count)); reconciling again") }
-            previous = device
+            guard !Task.isCancelled, Date() < deadline else { return .uncertified("Catalog deadline reached or cancelled") }
+            do {
+                let latest = try await deviceObjectHandles()
+                guard !Task.isCancelled, isConnected, !isAccessRestricted, Date() < deadline else {
+                    return .uncertified("Catalog verification interrupted or timed out")
+                }
+                if latest == device && version == catalogVersion { return .certified(files.count) }
+                progress?("  Catalog changed; restarting detailed verification")
+            } catch { return .uncertified("Catalog re-query failed: \(error)") }
         }
     }
 

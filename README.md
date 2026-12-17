@@ -221,6 +221,7 @@ NOTARY_PROFILE=cokacrecorder-notary ./scripts/release.sh
 | `ARCHS` | `arm64 x86_64` | Architectures to build. `arm64` alone builds an Apple silicon–only binary (will not run on Intel Macs) |
 | `SKIP_NOTARIZE` | (unset) | `1` signs without notarizing (for use on your own Mac) |
 | `SKIP_GIT` | (unset) | `1` skips the git check and commit |
+| `GIT_REMOTE_URL` | `https://github.com/kstost/iphone-media.git` | If the folder is not a repository, it is attached to this remote and continues from `origin/main` instead of starting a new history. Set empty to disable |
 
 ```bash
 ARCHS=arm64 NOTARY_PROFILE=cokacrecorder-notary ./scripts/release.sh   # Apple silicon only

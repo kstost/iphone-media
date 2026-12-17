@@ -8,13 +8,15 @@
 # If every step succeeds, all changes are git-added and committed on the main branch (nothing is pushed).
 # If there is no repository, one is created with branch main. Aborts before starting on any branch other than main.
 #
-# Overridable via environment variables: IDENTITY, NOTARY_PROFILE, ARCHS, SKIP_NOTARIZE=1, SKIP_GIT=1
+# Overridable via environment variables: IDENTITY, NOTARY_PROFILE, ARCHS, SKIP_NOTARIZE=1, SKIP_GIT=1,
+#   GIT_REMOTE_URL (default https://github.com/kstost/iphone-media.git; empty = do not attach a remote)
 set -eu
 cd "$(dirname "$0")/.."
 
 IDENTITY="${IDENTITY:-Developer ID Application: Seungtae Kim (58D934A2CR)}"
 PROFILE="${NOTARY_PROFILE:-notary}"
 PLIST="Sources/iPhoneMediaCLI/Info.plist"
+GIT_REMOTE_URL="${GIT_REMOTE_URL-https://github.com/kstost/iphone-media.git}"
 VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")
 BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST")
 DIST="dist"
@@ -85,7 +87,10 @@ codesign -dvv "$DIST/iphone-media" 2>&1 | grep -E "Identifier|Authority=Develope
 step "Creating zip (executable + LICENSE)"
 STAGE=$(mktemp -d)
 cp "$DIST/iphone-media" LICENSE "$STAGE/"
-ditto -c -k "$STAGE" "$ZIP"
+# Strip extended attributes (quarantine/provenance) so the zip has no AppleDouble "._*" entries.
+xattr -cr "$STAGE"
+ditto -c -k --norsrc --noextattr --noqtn --noacl "$STAGE" "$ZIP"
+if unzip -Z1 "$ZIP" | grep -q '^\._\|/\._'; then echo "The zip contains AppleDouble (._*) entries — aborting"; exit 1; fi
 rm -rf "$STAGE"
 unzip -l "$ZIP"
 echo "$ZIP"
@@ -110,6 +115,16 @@ if [ "${SKIP_GIT:-0}" != "1" ]; then
     git init -q
     git symbolic-ref HEAD refs/heads/main
     echo "Created a new repository (branch main)."
+    if [ -n "$GIT_REMOTE_URL" ]; then
+      # If the folder lost its .git, continue the existing remote history instead of starting a new one.
+      git remote add origin "$GIT_REMOTE_URL"
+      if git fetch -q origin 2>/dev/null && git rev-parse -q --verify origin/main >/dev/null; then
+        git reset -q --soft origin/main
+        echo "Attached to $GIT_REMOTE_URL and continued from origin/main ($(git rev-parse --short origin/main))."
+      else
+        echo "Remote $GIT_REMOTE_URL has no main branch yet (or is unreachable); starting a new history."
+      fi
+    fi
   fi
   git add -A
   if git diff --cached --quiet; then
@@ -129,4 +144,4 @@ fi
 
 step "Done"
 ls -lh "$DIST"
-echo "Install: unzip $ZIP -d ~/.local/bin  (or /usr/local/bin)"
+echo "Install: unzip the zip, then move iphone-media to ~/.local/bin or /usr/local/bin (see README \"Installation\")"

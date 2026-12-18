@@ -2,7 +2,7 @@ import Foundation
 @testable import MediaCore
 
 @MainActor
-final class FakeSession: CameraReading, CameraDeleting {
+final class FakeSession: CameraReading, CameraDeleting, DeferredCatalogCheck {
     var device: DeviceInfo
     let generation: String
     var isConnected = true
@@ -35,13 +35,31 @@ final class FakeSession: CameraReading, CameraDeleting {
     init(device: DeviceInfo, files: [SourceFile], contents: [String: Data]) {
         self.device = device
         self.generation = "g" + UUID().uuidString.prefix(6)
-        self.files = files
+        self.files = files.enumerated().map { index, file in
+            var copy = file
+            if copy.ptpObjectHandle == nil { copy.ptpObjectHandle = UInt32(index + 1) }
+            return copy
+        }
         self.contents = contents
+    }
+
+    var allowEarlyCopy = false
+    var deferredResult: Bool?
+    var checkPending = false
+    func finishCheck(timeout: TimeInterval, progress: ((String) -> Void)?) async {
+        guard checkPending else { return }
+        checkPending = false
+        events.append("verify")
+        catalogCertified = deferredResult == true
     }
 
     var certifyRequested: Bool?
     func loadCatalog(timeout: TimeInterval, certify: Bool, progress: ((String) -> Void)?) async throws -> [SourceFile] {
         certifyRequested = certify
+        if certify && allowEarlyCopy && deferredResult != nil {
+            checkPending = true
+            catalogCertified = false
+        }
         progress?("  Catalog 100%")
         return files
     }
@@ -89,7 +107,19 @@ final class FakeSession: CameraReading, CameraDeleting {
         return outcome
     }
 
-    func currentCatalog() throws -> [SourceFile] { files }
+    var inventoryReads = 0
+    var inventoryHook: ((Int, Set<UInt32>) throws -> Set<UInt32>)?
+    func deviceObjectHandles() async throws -> Set<UInt32> {
+        inventoryReads += 1
+        let ids = Set(files.compactMap(\.ptpObjectHandle))
+        return try inventoryHook?(inventoryReads, ids) ?? ids
+    }
+
+    var catalogReads = 0
+    func currentCatalog() throws -> [SourceFile] {
+        catalogReads += 1
+        return files
+    }
 
     func sourceFingerprint(handle: String) -> String? {
         guard fingerprintEnabled else { return nil }
@@ -104,7 +134,9 @@ final class FakeSession: CameraReading, CameraDeleting {
 
     /// 확정 이후 항목 추가(장치 이벤트 모의)
     func addLate(_ f: SourceFile, data: Data) {
-        files.append(f)
+        var item = f
+        if item.ptpObjectHandle == nil { item.ptpObjectHandle = (files.compactMap(\.ptpObjectHandle).max() ?? 0) + 1 }
+        files.append(item)
         contents[f.handle] = data
         changes.addedCount += 1
         catalogVersion += 1

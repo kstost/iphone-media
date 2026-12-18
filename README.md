@@ -124,10 +124,11 @@ Selection always works on whole groups of related files. Options can be combined
 | `--dry-run` | Show candidates and blocked groups only (`move --dry-run` also downloads nothing). |
 | `--auto-delete <4 chars>` | Delete without the typed confirmation. The value must match the last 4 characters of the connected device's key, otherwise nothing is deleted. Without it, you must type `DELETE <file count> <4 chars>`. |
 | `--each` | (`move` only, requires `--auto-delete`) Copy → verify → delete each group immediately, freeing iPhone space as it goes. Stops everything at the first failure or mismatch. |
-| `--trust-transfer` | Delete based on transfer verification only (download succeeded, size and name match, re-hash after storing matches — V2) without re-reading the original from the iPhone. About 2× faster; cannot detect the very rare case of equal name and size but different content. |
-| `--full-verify` | Always re-read the whole original over USB and compare SHA-256 (slowest, strictest). |
+| `--full-verify` | **Default.** Read the original over USB and compare SHA-256 against the backup. |
+| `--prefer-fingerprint` | Accept matching Apple fingerprints. A missing or different fingerprint triggers a full SHA-256 comparison. |
+| `--trust-transfer` | Skip the source re-read. Transfer checks and a local re-hash cannot detect a different original with the same name and size. |
 
-Default source check (V3): if the iPhone-provided fingerprint matches the backup's fingerprint the file passes; otherwise the original is fully re-read over USB and compared by SHA-256.
+Choose at most one verification option. Full verification can take longer on large videos.
 
 ### Other options
 
@@ -143,16 +144,16 @@ Default source check (V3): if the iPhone-provided fingerprint matches the backup
 
 | Area | Behavior |
 |---|---|
-| Catalog completeness | No time- or count-based guessing. For commands that may delete (`move` / `delete`), the tool asks the iPhone over PTP for every object (`GetObjectHandles`, then `GetObjectInfo` per object) and checks, file by file, that every file the iPhone reports (folder path, name, size) is present in the received catalog, and that a second query returns the same object list. If this cannot be established, the run only copies (fail-closed). `list` / `plan` / `copy` skip this check. This takes time (one PTP request per object). |
+| Catalog completeness | For `move`, an exact match of object handles allows copying to start early. Before any deletion, `move` and `delete` read each PTP object and any missing parent folders once per scan, check unique paths, object IDs and available sizes against the same catalog used for planning, then query the full handle list again. A change during verification, a missing path, or a mismatch blocks deletion for the run. With `move --each`, deferred verification runs after the first group is copied. |
 | Grouping | Files are grouped only by API relationships (sidecars, paired RAW, group/related UUID). Files related only by file name are **copied but never deleted**. |
 | Download | Per-file staging, `deleteAfterSuccessfulDownload: false`, returned file name validated, 120 s no-progress timeout, up to 2 retries, failed attempts quarantined (not deleted). |
 | Commit | `F_FULLFSYNC` → `renamex_np(RENAME_EXCL)` (no overwrite) → directory sync → re-hash of the final file (V2). |
 | Records | Every state change is appended to a JSONL log with fsync; snapshots are replaced atomically; the log is replayed on open. |
 | Destination volume | For `/Volumes/<name>` paths the volume must really be mounted; volume UUID and `st_dev` are re-checked before every write and delete. |
-| Group composition | Right before each group is deleted, groups are recomputed from the iPhone's current catalog; a group is deleted only if its members match the plan exactly (a late MOV/AAE blocks only that group). |
+| Group composition | Before each deletion, the group's current members and handles must match the plan. If the only observed changes are the exact removals for a successfully deleted group, the tool removes that group from its index. Other changes or missing removal events trigger a fresh catalog check before the next deletion. |
 | Deletion gates | Connected, unlocked, delete capability present, stable device ID, same device as the run, same destination volume, catalog completeness established. |
-| Before each deletion | Backup re-hash → source check (V3, or V2 with `--trust-transfer`) → deletion intent made durable → delete request. The method used is stored per file in `sourceVerificationMethod`. |
-| Results | Each file is recorded as deleted / deleteFailed / deleteUnknown. A partial group result stops all further deletions; unknown results are never retried automatically. |
+| Before each deletion | Backup re-hash → selected source check → durable deletion intent → final volume, path, file identity, timestamp and cancellation checks → delete request. The method used is stored per file in `sourceVerificationMethod`. |
+| Results | After every group, a fresh PTP handle list must confirm removal of each successful item. The tool stops if unrelated objects disappear, a device error occurs or the results conflict. Unconfirmed items are recorded as `deleteUnknown` and never retried automatically. This detects unexpected removals after the request and cannot undo them. |
 | Approval | Typed `DELETE <count> <4 chars>`, or `--auto-delete <4 chars>` matching the device. `--yes` is rejected. |
 
 ## Storage layout
@@ -272,7 +273,7 @@ dist/iphone-media --version
 
 ## Out of scope
 
-Originals stored only in iCloud, hidden or locked albums, albums, favorites, edit history, and emptying **Recently Deleted** are not handled. Items deleted by this tool stay in the iPhone's **Recently Deleted** album for 30 days. If iCloud Photos is enabled, deletions propagate to iCloud and your other devices.
+Originals stored only in iCloud, hidden or locked albums, albums, favorites, edit history, and emptying **Recently Deleted** are not handled. **Treat deletion as permanent. Recovery from Recently Deleted is not guaranteed.** If iCloud Photos is enabled, deletions propagate to iCloud and your other devices.
 
 ## Exit codes
 

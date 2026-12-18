@@ -30,13 +30,12 @@ let cancelFlag = CancellationFlag()
 
 // SIGINT: 첫 번째는 새 작업 시작을 멈추고 현재 단계를 기록한 뒤 종료, 두 번째는 즉시 종료.
 signal(SIGINT, SIG_IGN)
-let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-var interruptCount = 0
+// The main actor may be syncing the deletion intent. Set the flag independently.
+let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: DispatchQueue(label: "iphone-media.interrupt"))
 sigint.setEventHandler {
-    interruptCount += 1
-    if interruptCount == 1 {
+    if !cancelFlag.isCancelled {
         cancelFlag.cancel()
-        FileHandle.standardError.write(Data("\nInterrupt requested: stopping after the current file/group. Press again to exit immediately (an in-progress deletion may be left with an unknown result).\n".utf8))
+        FileHandle.standardError.write(Data("\nInterrupt requested. Stopping before the next delete request. Press again to exit immediately (an in-progress deletion may be left with an unknown result).\n".utf8))
     } else {
         exit(ExitCode.interrupted.rawValue)
     }

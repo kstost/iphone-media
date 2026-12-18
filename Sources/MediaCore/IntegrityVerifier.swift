@@ -98,3 +98,37 @@ public enum IntegrityVerifier {
         try await offMain { try digestFile(at: url, expectedBytes: expectedBytes) }
     }
 }
+
+/// Tie a verified digest to the file still present at the recorded path.
+/// Recheck the whole group after all asynchronous work and the intent log sync.
+struct BackupIdentity {
+    let relativePath: String
+    let url: URL
+    private let original: stat
+
+    init(root: URL, relativePath: String, digest: FileDigest) throws {
+        self.relativePath = relativePath
+        url = try Posix.resolveInside(root: root, relative: relativePath)
+        try Posix.ensureNoSymlinkParents(root: root, relative: relativePath)
+        guard let info = Posix.lstatInfo(url.path), Posix.isRegular(info.st_mode),
+              Int64(info.st_size) == digest.bytes else { throw VerificationError.changedDuringRead(url.path) }
+        original = info
+    }
+
+    func validate(root: URL) throws {
+        try Posix.ensureNoSymlinkParents(root: root, relative: relativePath)
+        guard let current = Posix.lstatInfo(url.path), Posix.isRegular(current.st_mode),
+              current.st_dev == original.st_dev, current.st_ino == original.st_ino,
+              current.st_size == original.st_size, Posix.mtime(current) == Posix.mtime(original),
+              Self.ctime(current) == Self.ctime(original) else { throw VerificationError.changedDuringRead(url.path) }
+    }
+
+    private static func ctime(_ info: stat) -> (Int, Int) {
+        #if canImport(Darwin)
+        let value = info.st_ctimespec
+        #else
+        let value = info.st_ctim
+        #endif
+        return (Int(value.tv_sec), Int(value.tv_nsec))
+    }
+}

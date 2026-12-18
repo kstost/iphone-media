@@ -70,6 +70,8 @@ public protocol CameraReading: AnyObject {
 @MainActor
 public protocol CameraDeleting: AnyObject {
     var canDeleteFiles: Bool { get }
+    /// 기기에 직접 요청한 현재 PTP 객체 ID 목록. 삭제 응답과 별도로 검증한다.
+    func deviceObjectHandles() async throws -> Set<UInt32>
     func deleteFiles(handles: [String], timeout: TimeInterval) async throws -> DeleteOutcome
 }
 

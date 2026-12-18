@@ -9,7 +9,7 @@ public final class SourceVerifier {
     public var chunkSize = 8 * 1024 * 1024
     /// true면 iPhone 제공 fingerprint가 로컬 백업과 일치할 때 전체 재읽기를 생략한다.
     /// 불일치·없음이면 전체 재읽기로 판정한다(fingerprint 불일치만으로 삭제/중지 판단을 하지 않음).
-    public var preferFingerprint = true
+    public var preferFingerprint = false
     public var noProgressTimeout: TimeInterval = 120
     private var rangeReadUnsupported = false
 
@@ -46,6 +46,7 @@ public final class SourceVerifier {
                 }
             }
         }
+        if ctx.cancel.isCancelled || Task.isCancelled { return .unverifiable("Cancelled") }
         return await viaRedownload(record: record, handle: handle, digest: digest)
     }
 
@@ -58,6 +59,7 @@ public final class SourceVerifier {
         var hasher = SHA256Hasher()
         var offset: Int64 = 0
         while offset < expected {
+            if ctx.cancel.isCancelled || Task.isCancelled { return .failure(.failedAfterStart("Cancelled")) }
             let want = Int(min(Int64(chunkSize), expected - offset))
             let data: Data
             do {

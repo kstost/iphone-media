@@ -373,6 +373,7 @@ final class WorkflowTests: XCTestCase {
         let s = Scenario()
         s.session.fingerprintEnabled = true
         var o = s.options("move")
+        o.preferFingerprint = true
         o.autoDeleteDeviceID = s.device.shortID
         let code = await s.app.run(o)
         XCTAssertEqual(code, .success, s.output.all)
@@ -387,6 +388,7 @@ final class WorkflowTests: XCTestCase {
         s.session.fingerprintEnabled = true
         s.session.fingerprintOverride["s1#3"] = "something-else"
         var o = s.options("move")
+        o.preferFingerprint = true
         o.autoDeleteDeviceID = s.device.shortID
         let code = await s.app.run(o)
         XCTAssertEqual(code, .success, s.output.all)
@@ -404,6 +406,7 @@ final class WorkflowTests: XCTestCase {
         s.session.afterDownloads = 5
         s.session.onAfterDownloads = { swapper.swap() }
         var o = s.options("move")
+        o.preferFingerprint = true
         o.autoDeleteDeviceID = s.device.shortID
         let code = await s.app.run(o)
         XCTAssertEqual(code, .deletion)
@@ -438,6 +441,73 @@ final class WorkflowTests: XCTestCase {
         let m = try s.store(s.runIDs[0]).manifest
         XCTAssertTrue(m.records.allSatisfy { $0.state == .deleted })
         XCTAssertEqual(m.approvals.count, 1, "승인 기록은 한 번")
+    }
+
+    func testDeferredVerificationRunsOnceBeforeAnyDeletion() async throws {
+        for each in [false, true] {
+            for verified in [false, true] {
+                let s = Scenario()
+                s.session.deferredResult = verified
+                var options = s.options("move")
+                options.each = each
+                options.autoDeleteDeviceID = s.device.shortID
+                let code = await s.app.run(options)
+                let events = s.session.events
+                XCTAssertEqual(events.filter { $0 == "verify" }.count, 1)
+                let check = try XCTUnwrap(events.firstIndex(of: "verify"))
+                XCTAssertEqual(events[..<check].filter { $0.hasPrefix("dl:") }.count, each ? 2 : 5)
+                XCTAssertFalse(events[..<check].contains { $0.hasPrefix("del:") })
+                XCTAssertEqual(s.session.downloadCount, 5)
+                XCTAssertEqual(code, verified ? .success : .deletion, s.output.all)
+                XCTAssertEqual(s.session.totalDeleteRequests, verified ? 3 : 0)
+                XCTAssertEqual(s.session.catalogReads, verified ? 1 : 0)
+            }
+        }
+    }
+
+    func testWholeGroupRemovalReusesOtherGroupsAndCountsEvents() async {
+        for each in [true, false] {
+            let s = Scenario()
+            var options = s.options("move")
+            options.each = each
+            options.autoDeleteDeviceID = s.device.shortID
+            let code = await s.app.run(options)
+            XCTAssertEqual(code, .success, s.output.all)
+            XCTAssertEqual(s.session.catalogReads, 1)
+            XCTAssertEqual(s.session.deleteCalls.count, 3)
+            XCTAssertTrue(s.output.all.contains("removal events: 5/5"), s.output.all)
+        }
+    }
+
+    func testMissingRemovalEventsRequireRefresh() async {
+        let s = Scenario()
+        s.session.emitRemovalEvents = false
+        let code = await s.app.run(s.options("move"))
+        XCTAssertEqual(code, .success, s.output.all)
+        XCTAssertEqual(s.session.catalogReads, 3)
+        XCTAssertTrue(s.output.all.contains("removal events: 0/5"), s.output.all)
+    }
+
+    func testUnrelatedEventsDuringDeletionInvalidateCachedGroups() async {
+        for each in [true, false] {
+            let s = Scenario()
+            let session = s.session
+            session.deleteBehavior = { [weak session] handles in
+                if handles.contains("s1#1") {
+                    let late = SourceFile(handle: "late", name: "IMG_0002.AAE",
+                                          folderPath: ["DCIM", "100APPLE"], size: 42, creationDate: nil)
+                    session?.addLate(late, data: Data(count: 42))
+                }
+                return DeleteOutcome(succeeded: Set(handles))
+            }
+            var options = s.options("move")
+            options.each = each
+            options.autoDeleteDeviceID = s.device.shortID
+            let code = await s.app.run(options)
+            XCTAssertEqual(code, .success, s.output.all)
+            XCTAssertEqual(session.catalogReads, 2)
+            XCTAssertEqual(Set(session.deleteCalls.flatMap { $0 }), ["s1#1", "s1#2", "s1#4", "s1#5"])
+        }
     }
 
     func testTrustTransferSkipsSourceReread() async throws {

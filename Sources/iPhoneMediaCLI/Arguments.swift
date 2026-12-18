@@ -57,7 +57,7 @@ enum Arguments {
                iphone-media move --device 4705 --dest ~/Pictures/iphone-backup --max-size 5GB
                iphone-media move --device 4705 --dest ~/Pictures/iphone-backup \\
                    --screen-recordings --smallest-first --max-size 10GB \\
-                   --each --trust-transfer --auto-delete E395
+                   --each --auto-delete E395
 
       delete --device <ID> --dest <path> --run <RUN_ID> [--dry-run] [deletion options]
           Deletes from the iPhone only the items backed up by an earlier copy/move run (Run ID).
@@ -129,15 +129,12 @@ enum Arguments {
       --each                    (move only, requires --auto-delete) Delete each group right
                                 away, freeing iPhone space immediately. Stops everything at
                                 the first failure or mismatch.
-      --trust-transfer          Delete based on transfer checks only (download succeeded, size
-                                and name match, re-hash after storing matches — V2), without
-                                re-reading the original from the iPhone. About 2x faster.
-                                Cannot detect the very rare case of equal size and name but
-                                different content.
-      --full-verify             Ignore the iPhone fingerprint and always re-read the whole
-                                original over USB, comparing SHA-256 (slowest, strictest).
-      Default source check (V3): passes if the iPhone fingerprint matches the backup;
-      if it differs or is missing, the original is fully re-read.
+      --full-verify             Re-read the whole iPhone original and compare SHA-256 (default).
+      --prefer-fingerprint      Accept matching Apple fingerprints. If unavailable or different,
+                                re-read the whole original and compare SHA-256.
+      --trust-transfer          Skip reading the original. Transfer checks and a local re-hash
+                                cannot detect an original with the same name and size but
+                                different content. Choose only one verification option.
 
     ────────────────────────────────────────────────────────────────────────
     ALWAYS CHECKED BEFORE DELETING (any failure skips that group or the whole run)
@@ -168,8 +165,9 @@ enum Arguments {
     CAUTIONS
     ────────────────────────────────────────────────────────────────────────
       • If iCloud Photos is on, deletions propagate to iCloud and your other devices.
-      • Deleted items stay in the iPhone's 'Recently Deleted' album for 30 days
-        (this tool does not empty it).
+      • Treat deletion as permanent. Recovery from Recently Deleted is not guaranteed.
+      • After each deletion the tool checks the iPhone object list. Missing unrelated
+        objects or uncertain results stop further deletion. No delete is retried automatically.
       • Originals stored only in iCloud, Hidden/Locked albums, and albums, favorites or edit
         history are not exposed over USB and may not be backed up.
       • Keep a second backup of important photos on another storage device.
@@ -259,6 +257,7 @@ enum Arguments {
             case "--version": return .version
             case "--each": o.each = true
             case "--full-verify": o.fullVerify = true
+            case "--prefer-fingerprint": o.preferFingerprint = true
             case "--trust-transfer": o.trustTransfer = true
             case "--auto-delete":
                 let v = try value(a)
@@ -290,8 +289,11 @@ enum Arguments {
         if o.each && (o.command != "move" || o.autoDeleteDeviceID == nil || o.dryRun) {
             throw MediaError.usage("--each can only be used with move together with --auto-delete (not with --dry-run)")
         }
-        if o.trustTransfer && o.fullVerify {
-            throw MediaError.usage("--trust-transfer and --full-verify cannot be used together")
+        if o.preferFingerprint && !["move", "delete"].contains(o.command) {
+            throw MediaError.usage("--prefer-fingerprint can only be used with move/delete")
+        }
+        if [o.fullVerify, o.preferFingerprint, o.trustTransfer].filter({ $0 }).count > 1 {
+            throw MediaError.usage("Choose only one of --full-verify, --prefer-fingerprint or --trust-transfer")
         }
         if o.trustTransfer && !["move", "delete"].contains(o.command) {
             throw MediaError.usage("--trust-transfer can only be used with move/delete")

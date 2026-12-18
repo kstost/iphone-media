@@ -54,8 +54,25 @@ public final class DeleteEngine {
     private var approvedOnce = false
     /// --trust-transfer: 전송 성공·크기 일치·이름 일치·저장 후 재해시 일치(V2)면 원본 재읽기(V3) 없이 삭제.
     public var trustTransfer = false
-    private var requestedHandles: Set<String> = []
     private let verifier: SourceVerifier
+    private let audit: DeletionAudit
+    private var cancelled: Bool { ctx.cancel.isCancelled || Task.isCancelled }
+    private var sourceCheckDescription: String {
+        if trustTransfer { return "V2 transfer checks only (--trust-transfer skips reading the original)" }
+        return preferFingerprint ? "fingerprint with full SHA-256 fallback" : "full source SHA-256 comparison"
+    }
+
+    // The manifest's group membership is immutable, even as record states change.
+    private lazy var groupIndices: [String: [Int]] = {
+        let groups = ctx.store.manifest.groups
+        return Dictionary(grouping: groups.indices, by: { groups[$0].id })
+    }()
+
+    private func selectedGroups(_ ids: Set<String>?) -> [GroupRecord] {
+        let groups = ctx.store.manifest.groups
+        guard let ids else { return groups }
+        return ids.flatMap { groupIndices[$0] ?? [] }.sorted().map { groups[$0] }
+    }
 
     public init(session: CameraSession, context: RunContext, confirmer: Confirmer,
                 controlAuthorization: AuthorizationState, command: String) {
@@ -64,6 +81,7 @@ public final class DeleteEngine {
         self.confirmer = confirmer
         self.controlAuthorization = controlAuthorization
         self.command = command
+        self.audit = DeletionAudit(session: session)
         self.verifier = SourceVerifier(session: session, context: context)
     }
 
@@ -89,19 +107,43 @@ public final class DeleteEngine {
     // MARK: 최신 목록 기준 그룹 구성 확인
 
     private var currentGroupsVersion: Int?
-    private var currentGroups: [String: (recordIDs: Set<String>, handles: [String: String], blocked: [String])] = [:]
+    private var currentGroups: [String: PlannedGroup] = [:]
+    private var currentHandles: [String: String] = [:]
+    private var objectIDs: [String: UInt32] = [:]
+
+    // Keep only counters across the await. Holding a copy of removedHandles
+    // would force a copy of the entire set on every removal.
+    private struct RemovalBaseline {
+        let added, renamed, removed, unknown: Int
+
+        init?(_ changes: CatalogChanges, handles: [String]) {
+            guard !handles.isEmpty, handles.allSatisfy({ !changes.removedHandles.contains($0) }) else { return nil }
+            added = changes.addedCount
+            renamed = changes.renamedCount
+            removed = changes.removedHandles.count
+            unknown = changes.unknownRemovedCount
+        }
+
+        func matches(_ changes: CatalogChanges, handles: [String]) -> Bool {
+            changes.addedCount == added && changes.renamedCount == renamed &&
+            changes.unknownRemovedCount == unknown && changes.removedHandles.count == removed + handles.count &&
+            handles.allSatisfy { changes.removedHandles.contains($0) }
+        }
+    }
 
     /// 장치의 최신 목록으로 그룹을 다시 계산한다(이벤트가 있었을 때만).
     private func refreshCurrentGroups() throws {
         if currentGroupsVersion == session.catalogVersion { return }
         let tz = TimeZone(identifier: ctx.store.manifest.timeZoneID) ?? .current
-        let plan = TransferPlanner.makePlan(device: session.device, files: try session.currentCatalog(), timeZone: tz)
-        var handleOf: [String: String] = [:]
-        for f in plan.files { handleOf[f.recordID] = f.handle }
+        let files = try session.currentCatalog()
+        _ = try CatalogScan.index(files)
+        let plan = TransferPlanner.makePlan(device: session.device, files: files, timeZone: tz)
+        objectIDs = [:]
+        for file in files { objectIDs[file.handle] = file.ptpObjectHandle }
+        currentHandles = [:]
+        for file in plan.files { currentHandles[file.recordID] = file.handle }
         currentGroups = [:]
-        for g in plan.groups {
-            currentGroups[g.id] = (Set(g.recordIDs), handleOf.filter { g.recordIDs.contains($0.key) }, g.deleteBlockedReasons)
-        }
+        for group in plan.groups { currentGroups[group.id] = group }
         currentGroupsVersion = session.catalogVersion
     }
 
@@ -113,9 +155,9 @@ public final class DeleteEngine {
         guard let current = currentGroups[group.id] else {
             return "Group composition changed in the latest catalog (related files added/removed/renamed) — keeping source"
         }
-        if current.recordIDs != Set(group.recordIDs) { return "Group files differ in the latest catalog — keeping source" }
-        if !current.blocked.isEmpty { return "Relationships unclear in the latest catalog: \(current.blocked.joined(separator: "; "))" }
-        for rid in group.recordIDs where current.handles[rid] != mapping[rid] {
+        if Set(current.recordIDs) != Set(group.recordIDs) { return "Group files differ in the latest catalog — keeping source" }
+        if !current.deleteBlockedReasons.isEmpty { return "Relationships unclear in the latest catalog: \(current.deleteBlockedReasons.joined(separator: "; "))" }
+        for rid in group.recordIDs where currentHandles[rid] != mapping[rid] {
             return "Item objects changed in the latest catalog (re-exposed) — keeping source"
         }
         return nil
@@ -125,7 +167,7 @@ public final class DeleteEngine {
     func evaluate(group: GroupRecord, mapping: [String: String]) -> (candidate: Bool, alreadyDeleted: Bool, reasons: [String]) {
         var reasons = group.deleteBlockedReasons
         let records = group.recordIDs.compactMap { ctx.store.record($0) }
-        if records.count != group.recordIDs.count { reasons.append("Group has files not in the manifest") }
+        if records.isEmpty || records.count != group.recordIDs.count || Set(group.recordIDs).count != records.count { reasons.append("Group has files not in the manifest") }
         if !records.isEmpty && records.allSatisfy({ $0.state == .deleted }) { return (false, true, []) }
         for r in records {
             switch r.state {
@@ -161,10 +203,21 @@ public final class DeleteEngine {
     public func run(mapping: [String: String], dryRun: Bool, onlyGroups: Set<String>? = nil) async -> (DeleteSummary, MediaError?) {
         var summary = DeleteSummary()
         summary.dryRun = dryRun
-        let manifest = ctx.store.manifest
 
+        if !dryRun, !session.catalogCertified, let gate = sessionGate() {
+            summary.stopReason = gate
+            ctx.output.info("Deletion gate not met: \(gate)")
+            return (summary, .deletion(gate))
+        }
+        if !dryRun {
+            if cancelled { return (summary, .cancelled) }
+            do { try audit.checkEvents() } catch {
+                summary.stopReason = String(describing: error)
+                return (summary, .deletion(String(describing: error)))
+            }
+        }
         var candidates: [GroupRecord] = []
-        for g in manifest.groups where onlyGroups?.contains(g.id) ?? true {
+        for g in selectedGroups(onlyGroups) {
             let e = evaluate(group: g, mapping: mapping)
             if e.alreadyDeleted { summary.alreadyDeletedGroups += 1; continue }
             guard e.candidate else { summary.blocked.append(BlockedGroup(groupID: g.id, reasons: e.reasons)); continue }
@@ -185,7 +238,7 @@ public final class DeleteEngine {
         }
 
         if dryRun {
-            ctx.output.info("dry-run: the delete API was not called. In a real run, each group must pass a backup re-hash and source re-check (V3) again after approval.")
+            ctx.output.info("Dry run. Actual deletion requires a backup re-hash and \(sourceCheckDescription).")
             return (summary, nil)
         }
         if let gate {
@@ -197,24 +250,28 @@ public final class DeleteEngine {
             return (summary, summary.blocked.isEmpty ? nil : .deletion("No groups can be deleted"))
         }
         if approvedOnce { return await deleteCandidates(candidates, mapping: mapping, summary: summary) }
+        if cancelled { return (summary, .cancelled) }
         let phrase: String
         if let token = autoDeleteDeviceID {
             guard token.uppercased() == session.device.shortID else {
-                summary.stopReason = "--auto-delete value (\(token)) does not match the current device (...\(session.device.shortID)) — keeping source"
-                ctx.output.info(summary.stopReason!)
-                return (summary, .deletion(summary.stopReason!))
+                let reason = "--auto-delete value (\(token)) does not match the current device (...\(session.device.shortID)) — keeping source"
+                summary.stopReason = reason
+                ctx.output.info(reason)
+                return (summary, .deletion(reason))
             }
             phrase = "--auto-delete \(session.device.shortID)"
             ctx.output.info("""
 
             Auto-delete (--auto-delete \(session.device.shortID)): deleting \(incremental ? "groups as they are copied and verified" : "\(summary.candidateFiles) files / \(summary.candidateGroups) groups") from \(session.device.name) without confirmation.
-            Right before deletion, each group goes through a backup re-hash, \(trustTransfer ? "a check of the transfer verification result (V2: success, size, name, post-save hash) — source re-read skipped (--trust-transfer)" : "an iPhone source check (V3: \(verifier.preferFingerprint ? "fingerprint first, full re-read on mismatch" : "full re-read"))"), and a group composition check.
+            Checks before deletion include a backup re-hash, \(sourceCheckDescription), and group membership.
+            Treat deletion as permanent. Recovery from Recently Deleted is not guaranteed.
             WARNING: If iCloud Photos is enabled, deletions may propagate to iCloud and your other devices.
             """)
         } else {
             guard confirmer.isInteractive else {
-                summary.stopReason = "Cannot ask for confirmation in a non-interactive run — use --auto-delete <last 4 characters of device ID>"
-                return (summary, .deletion(summary.stopReason!))
+                let reason = "Cannot ask for confirmation in a non-interactive run — use --auto-delete <last 4 characters of device ID>"
+                summary.stopReason = reason
+                return (summary, .deletion(reason))
             }
             phrase = "DELETE \(summary.candidateFiles) \(session.device.shortID)"
             ctx.output.info("""
@@ -225,26 +282,28 @@ public final class DeleteEngine {
             Delete candidates: \(summary.candidateFiles) files in \(summary.candidateGroups) groups
             Blocked: \(summary.blocked.count) groups (source kept)
             WARNING: If iCloud Photos is enabled, deletions may propagate to iCloud and your other devices.
-                     This tool does not empty 'Recently Deleted'.
-                     Right before deletion, each group is re-checked with a backup re-hash and an iPhone source check (V3).
+                     Treat deletion as permanent. Recovery from Recently Deleted is not guaranteed.
+                     Each group requires a backup re-hash and \(sourceCheckDescription).
             """)
             let answer = await confirmer.ask("Type \(phrase) to continue: ")
             guard answer?.trimmingCharacters(in: .whitespacesAndNewlines) == phrase else {
-                summary.stopReason = "User did not approve — keeping source"
-                ctx.output.info(summary.stopReason!)
-                return (summary, .deletion(summary.stopReason!))
+                let reason = "User did not approve — keeping source"
+                summary.stopReason = reason
+                ctx.output.info(reason)
+                return (summary, .deletion(reason))
             }
         }
         summary.approved = true
         do {
             try ctx.store.addApproval(ApprovalRecord(
                 at: Date(), command: command, deviceKey: session.device.deviceKey,
-                sessionGeneration: session.generation, volume: ctx.volume, planHash: manifest.planHash,
+                sessionGeneration: session.generation, volume: ctx.volume, planHash: ctx.store.manifest.planHash,
                 candidateFiles: summary.candidateFiles, candidateGroups: summary.candidateGroups,
                 confirmationPhrase: phrase, iCloudWarningShown: true))
         } catch {
-            summary.stopReason = "Failed to record approval: \(error)"
-            return (summary, .destination(summary.stopReason!))
+            let reason = "Failed to record approval: \(error)"
+            summary.stopReason = reason
+            return (summary, .destination(reason))
         }
         approvedOnce = true
         return await deleteCandidates(candidates, mapping: mapping, summary: summary)
@@ -254,8 +313,9 @@ public final class DeleteEngine {
                                   summary initial: DeleteSummary) async -> (DeleteSummary, MediaError?) {
         var summary = initial
         summary.approved = true
-        for (gi, group) in candidates.enumerated() {
-            if ctx.cancel.isCancelled { summary.stopReason = "Cancelled by user"; break }
+        var deletedHandles = Set<String>()
+        groups: for (gi, group) in candidates.enumerated() {
+            if cancelled { summary.stopReason = "Cancelled by user"; break }
             if let gate = sessionGate() { summary.stopReason = gate; break }
             if !incremental { ctx.output.info("[Delete \(gi + 1)/\(candidates.count)] group \(group.id)") }
             let groupStarted = Date()
@@ -267,45 +327,68 @@ public final class DeleteEngine {
                 summary.groupsSkippedAfterApproval += 1
                 continue
             }
+            // A previous request may have invalidated the cached catalog.
+            if let reason = compositionCheck(group: group, mapping: mapping) {
+                summary.blocked.append(BlockedGroup(groupID: group.id, reasons: [reason]))
+                summary.groupsSkippedAfterApproval += 1
+                ctx.output.info("  Blocked: \(reason)")
+                continue
+            }
             var records = group.recordIDs.compactMap { ctx.store.record($0) }
+            let handles = records.compactMap { mapping[$0.id] }
+            var targets: [String: UInt32] = [:]
+            for handle in handles { targets[handle] = objectIDs[handle] }
+            guard records.count == group.recordIDs.count, targets.count == records.count,
+                  Set(targets.values).count == records.count else {
+                summary.stopReason = "Missing or ambiguous deletion targets"
+                break
+            }
+
+            var backups: [BackupIdentity] = []
             var verifyFailure: String?
             var hardStop = false
-            for r in records {
-                let url = try! Posix.resolveInside(root: ctx.root, relative: r.relativePath!)
+            for (r, handle) in zip(records, handles) {
+                if cancelled { summary.stopReason = "Cancelled by user"; break groups }
+                guard let path = r.relativePath, let digest = r.digest else {
+                    summary.stopReason = "Missing backup path or hash"
+                    break groups
+                }
                 do {
-                    let d = try await IntegrityVerifier.digestOffMain(at: url, expectedBytes: r.digest!.bytes)
-                    if d != r.digest { verifyFailure = "\(r.sourceName): backup file hash does not match the record"; hardStop = true; break }
+                    let backup = try BackupIdentity(root: ctx.root, relativePath: path, digest: digest)
+                    let d = try await IntegrityVerifier.digestOffMain(at: backup.url, expectedBytes: digest.bytes)
+                    if d != digest { verifyFailure = "\(r.sourceName): backup file hash does not match the record"; hardStop = true; break }
+                    try backup.validate(root: ctx.root)
+                    backups.append(backup)
                 } catch {
                     verifyFailure = "\(r.sourceName): backup re-verification failed: \(error)"; hardStop = true; break
                 }
-                if r.verificationLevel == .v3 && r.sourceVerifiedSession == session.generation { continue }
+                if cancelled { summary.stopReason = "Cancelled by user"; break groups }
+                var updated = r
+                updated.sourceSession = session.generation
                 if trustTransfer {
-                    // evaluate()에서 V2 이상, 이름 변경 없음, 보고 크기 = 백업 크기를 이미 확인했다.
-                    var u = r
-                    u.sourceVerificationMethod = "trusted-transfer"
-                    u.sourceSession = session.generation
-                    do { try ctx.store.update(u) } catch { verifyFailure = "Failed to save record: \(error)"; hardStop = true }
-                    if verifyFailure != nil { break }
-                    continue
-                }
-                let verifyStarted = Date()
-                switch await verifier.verify(record: r, handle: mapping[r.id]!) {
-                case .match(let method):
-                    var u = r
-                    u.verificationLevel = .v3
-                    u.sourceVerifiedSession = session.generation
-                    u.sourceVerificationMethod = method
-                    u.sourceSession = session.generation
-                    do { try ctx.store.update(u) } catch {
-                        verifyFailure = "Failed to save record: \(error)"; hardStop = true
+                    updated.sourceVerificationMethod = "trusted-transfer"
+                    updated.sourceVerifiedSession = nil
+                    updated.verificationLevel = .v2
+                } else {
+                    let verifyStarted = Date()
+                    let outcome = await verifier.verify(record: r, handle: handle)
+                    if cancelled { summary.stopReason = "Cancelled by user"; break groups }
+                    switch outcome {
+                    case .match(let method):
+                        updated.verificationLevel = .v3
+                        updated.sourceVerifiedSession = session.generation
+                        updated.sourceVerificationMethod = method
+                        ctx.output.info("  Source check (\(method)) \(Format.seconds(Date().timeIntervalSince(verifyStarted))): \(r.sourceName)")
+                    case .mismatch(let m):
+                        verifyFailure = "\(r.sourceName): \(m)"; hardStop = true
+                    case .unverifiable(let m):
+                        verifyFailure = "\(r.sourceName): source cannot be verified: \(m)"
                     }
-                    ctx.output.info("  Source check (\(method)) \(Format.seconds(Date().timeIntervalSince(verifyStarted))): \(r.sourceName)")
-                case .mismatch(let m):
-                    verifyFailure = "\(r.sourceName): \(m)"; hardStop = true
-                case .unverifiable(let m):
-                    verifyFailure = "\(r.sourceName): source cannot be verified: \(m)"
                 }
                 if verifyFailure != nil { break }
+                do { try ctx.store.update(updated) } catch {
+                    verifyFailure = "Failed to save record: \(error)"; hardStop = true
+                }
             }
             if let verifyFailure {
                 summary.blocked.append(BlockedGroup(groupID: group.id, reasons: [verifyFailure]))
@@ -318,6 +401,14 @@ public final class DeleteEngine {
                 }
                 continue
             }
+            do {
+                try await audit.prepare(targets: targets, catalog: objectIDs)
+                try audit.checkEvents()
+            } catch {
+                summary.stopReason = "Cannot establish pre-delete inventory: \(error)"
+                break
+            }
+            if cancelled { summary.stopReason = "Cancelled by user"; break }
             if let gate = sessionGate() { summary.stopReason = gate; break }
             if let reason = compositionCheck(group: group, mapping: mapping) {
                 summary.blocked.append(BlockedGroup(groupID: group.id, reasons: [reason]))
@@ -327,20 +418,44 @@ public final class DeleteEngine {
                 continue
             }
 
-            // 삭제 의도를 먼저 영속화한다.
+            guard targets.allSatisfy({ objectIDs[$0.key] == $0.value }) else {
+                summary.stopReason = "Device object IDs changed during verification"
+                break
+            }
             records = group.recordIDs.compactMap { ctx.store.record($0) }
+            guard records.count == handles.count else { summary.stopReason = "Manifest changed"; break }
             do {
+                for backup in backups { try backup.validate(root: ctx.root) }
+                if cancelled { throw MediaError.cancelled }
                 for var r in records { r.state = .deletePending; try ctx.store.update(r) }
                 try ctx.store.note("deleteIntent", "group \(group.id): \(records.map(\.id).joined(separator: ","))")
                 for var r in records { r.state = .deleteRequested; try ctx.store.update(r) }
                 try ctx.store.syncLog(full: true)
             } catch {
-                summary.stopReason = "Failed to record deletion intent: \(error)"
+                summary.stopReason = "Pre-delete check or intent logging failed: \(error)"
                 break
             }
 
-            let handles = records.map { mapping[$0.id]! }
-            requestedHandles.formUnion(handles)
+            // Recheck immediately before handing the request to the camera.
+            do {
+                if let reason = sessionGate() { throw MediaError.deletion(reason) }
+                try audit.checkEvents()
+                for backup in backups { try backup.validate(root: ctx.root) }
+                if cancelled { throw MediaError.cancelled }
+            } catch {
+                summary.stopReason = "Deletion not submitted: \(error)"
+                // Only roll back a request that was definitely never submitted.
+                do {
+                    try ctx.checkVolume()
+                    for r in records { try ctx.store.update(r) }
+                    try ctx.store.note("deleteNotSubmitted", "\(group.id): \(error)")
+                } catch {
+                    summary.stopReason = "Deletion not submitted. Failed to restore manifest: \(error)"
+                }
+                break
+            }
+
+            let before = RemovalBaseline(session.changes, handles: handles)
             let deleteStarted = Date()
             var outcome: DeleteOutcome
             do {
@@ -349,23 +464,37 @@ public final class DeleteEngine {
                 outcome = DeleteOutcome(callError: "\(error)")
             }
 
+            let remaining: Set<UInt32>?
+            do {
+                remaining = try await audit.confirm(outcome, targets: targets, settle: postDeleteSettle)
+            } catch {
+                remaining = nil
+                summary.stopReason = "Cannot confirm deletion of \(group.id): \(error)"
+                ctx.output.info("  WARNING: \(error). Stopping further deletions.")
+            }
+
             var groupComplete = true
-            for var r in ctx.store.manifest.records where group.recordIDs.contains(r.id) {
-                let h = mapping[r.id]!
+            for (record, h) in zip(records, handles) {
+                var r = record
                 let ok = outcome.succeeded.contains(h)
                 let failReason = outcome.failed[h]
-                if ok && failReason == nil {
+                let present = targets[h].flatMap { remaining?.contains($0) }
+                if ok && failReason == nil && present == false {
                     r.state = .deleted
                     r.lastError = nil
                     summary.deletedFiles += 1
-                } else if let failReason, !ok {
+                    deletedHandles.insert(h)
+                } else if let failReason, !ok, present == true {
                     r.state = .deleteFailed
                     r.lastError = failReason
                     summary.failedFiles += 1
                     groupComplete = false
                 } else {
                     r.state = .deleteUnknown
-                    r.lastError = outcome.callError ?? "Not included in the deletion result, or the result was contradictory"
+                    r.lastError = summary.stopReason ?? (ok && present == true
+                        ? "Device reported success but the object is still present"
+                        : "Missing or contradictory deletion evidence")
+                    summary.stopReason = summary.stopReason ?? r.lastError
                     summary.unknownFiles += 1
                     groupComplete = false
                 }
@@ -376,6 +505,16 @@ public final class DeleteEngine {
             }
             if groupComplete {
                 summary.groupsDeleted += 1
+                // Removing an entire verified group leaves the other groups intact.
+                // On any additional or missing event, refresh from the device as usual.
+                if before?.matches(session.changes, handles: handles) == true {
+                    currentGroups[group.id] = nil
+                    for id in group.recordIDs { currentHandles[id] = nil }
+                    for handle in handles { objectIDs[handle] = nil }
+                    currentGroupsVersion = session.catalogVersion
+                } else {
+                    currentGroupsVersion = nil
+                }
                 ctx.output.info("  Deleted from iPhone: \(group.id) (delete request \(Format.seconds(Date().timeIntervalSince(deleteStarted))), whole group \(Format.seconds(Date().timeIntervalSince(groupStarted))))")
             } else {
                 summary.stopReason = summary.stopReason ?? "Deletion of group \(group.id) was incomplete; stopping further deletions"
@@ -383,15 +522,17 @@ public final class DeleteEngine {
             }
         }
 
-        // 보조 확인: 제거 이벤트 대조(불완전 카탈로그에서 안 보인다는 이유로 상태를 바꾸지 않는다).
-        if requestedHandles.count > 0 && postDeleteSettle > 0 {
-            try? await Task.sleep(nanoseconds: UInt64(postDeleteSettle * 1_000_000_000))
+        let removed = session.changes.removedHandles
+        summary.removalEventsConfirmed = deletedHandles.lazy.filter { removed.contains($0) }.count
+        if !incremental {
+            do { try ctx.store.checkpoint(full: true) } catch {
+                let message = "Failed to save deletion results: \(error)"
+                summary.stopReason = summary.stopReason ?? message
+                return (summary, .destination(message))
+            }
         }
-        let deletedHandles = Set(ctx.store.manifest.records.filter { $0.state == .deleted }.compactMap { mapping[$0.id] })
-        summary.removalEventsConfirmed = deletedHandles.intersection(session.changes.removedHandles).count
-        if !incremental { try? ctx.store.checkpoint(full: true) }
 
-        if ctx.cancel.isCancelled { return (summary, .cancelled) }
+        if cancelled { return (summary, .cancelled) }
         if summary.failedFiles > 0 || summary.unknownFiles > 0 || summary.stopReason != nil {
             return (summary, .deletion(summary.stopReason ?? "Some deletions failed or have unknown results"))
         }

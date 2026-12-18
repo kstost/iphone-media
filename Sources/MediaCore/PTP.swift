@@ -116,6 +116,7 @@ extension PTP {
 /// iPhone이 보고한 파일 목록과 ImageCaptureCore가 전달한 파일 목록을 경로·크기로 대조한다.
 public enum CatalogReconciler {
     public struct DeviceFile: Hashable, Sendable {
+        public var handle: UInt32
         public var path: String
         public var size: Int64?
     }
@@ -124,7 +125,7 @@ public enum CatalogReconciler {
     public static func deviceFiles(_ infos: [UInt32: PTPObjectInfo]) -> (files: [DeviceFile], unresolved: [String]) {
         var files: [DeviceFile] = []
         var unresolved: [String] = []
-        for (_, info) in infos where !info.isFolder {
+        for (handle, info) in infos where !info.isFolder {
             var parts = [info.filename]
             var parent = info.parent
             var ok = true
@@ -135,7 +136,7 @@ public enum CatalogReconciler {
                 parent = p.parent
                 guardCount += 1
             }
-            if ok { files.append(DeviceFile(path: norm(parts.joined(separator: "/")), size: info.knownSize)) }
+            if ok { files.append(DeviceFile(handle: handle, path: norm(parts.joined(separator: "/")), size: info.knownSize)) }
             else { unresolved.append(info.filename) }
         }
         return (files, unresolved)

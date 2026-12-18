@@ -16,6 +16,8 @@ public struct CommandOptions: Sendable {
     public var each = false
     /// 원본 확인에 fingerprint를 쓰지 않고 항상 전체 재읽기(SHA-256).
     public var fullVerify = false
+    /// 명시적으로 선택한 경우에만 원본 전체 읽기 대신 지문 일치를 허용한다.
+    public var preferFingerprint = false
     /// 원본 재읽기(V3) 없이 전송 검증(V2)만으로 삭제.
     public var trustTransfer = false
     /// move/delete: 장치 끝 4자리. 지정하면 확인 문구 입력 없이 삭제한다(나머지 검증은 동일).
@@ -67,6 +69,9 @@ public final class MediaApp {
     }
 
     private func dispatch(_ o: CommandOptions) async throws -> ExitCode {
+        if [o.fullVerify, o.preferFingerprint, o.trustTransfer].filter({ $0 }).count > 1 {
+            throw MediaError.usage("Choose only one source verification mode")
+        }
         if !o.filter.isEmpty {
             if ["verify", "delete", "resume"].contains(o.command) {
                 throw MediaError.usage("Selection options (--max-size/--since/--before/--folder/--limit/--ext/--screen-recordings/--smallest-first) can only be used with list/plan/copy/move")
@@ -308,7 +313,8 @@ public final class MediaApp {
             printPlan(plan, probeRoot: probe, destRoot: FileManager.default.fileExists(atPath: dest) ? (try? VolumeGuard.prepareRoot(dest, create: false)) : nil, json: o.json)
             let deletable = plan.groups.filter { $0.deleteBlockedReasons.isEmpty }
             output.info("dry-run: no downloads or deletions were performed.")
-            output.info("If copy and verification all succeed, up to \(deletable.reduce(0) { $0 + $1.recordIDs.count }) files (\(deletable.count) groups) become deletion candidates. Actual candidates are determined by the backup hashes and the iPhone source re-verification (V3).")
+            output.info("If copy and verification all succeed, up to \(deletable.reduce(0) { $0 + $1.recordIDs.count }) files (\(deletable.count) groups) become deletion candidates. Actual deletion requires the selected verification checks and a current device inventory.")
+            if !session.catalogCertified { output.info("Deletion blocked because the catalog could not be verified.") }
             if !session.canDeleteFiles { output.info("Note: this device does not support file deletion.") }
             if !control.permitsAccess { output.info("Note: deletion is blocked because device control permission is missing.") }
             if !session.device.hasStableID { output.info("Note: deletion is blocked because the device identifier is unstable.") }
@@ -365,8 +371,8 @@ public final class MediaApp {
                                    controlAuthorization: control, command: "move")
             del.postDeleteSettle = postDeleteSettle
             del.autoDeleteDeviceID = o.autoDeleteDeviceID
-            del.preferFingerprint = !o.fullVerify
-        del.trustTransfer = o.trustTransfer
+            del.preferFingerprint = o.preferFingerprint && !o.fullVerify
+            del.trustTransfer = o.trustTransfer
             let (ds, derr) = await del.run(mapping: mapping, dryRun: false)
             deleteSummary = ds
             if let derr { code = derr.exitCode; reason = derr.description }
@@ -390,9 +396,9 @@ public final class MediaApp {
         let del = DeleteEngine(session: session, context: ctx, confirmer: confirmer,
                                controlAuthorization: control, command: "move --each")
         del.incremental = true
-        del.postDeleteSettle = 0
+        del.postDeleteSettle = postDeleteSettle
         del.autoDeleteDeviceID = o.autoDeleteDeviceID
-        del.preferFingerprint = !o.fullVerify
+        del.preferFingerprint = o.preferFingerprint && !o.fullVerify
         del.trustTransfer = o.trustTransfer
 
         var copyTotal = CopySummary()
@@ -434,8 +440,14 @@ public final class MediaApp {
             delTotal.failedFiles += ds.failedFiles
             delTotal.unknownFiles += ds.unknownFiles
             delTotal.groupsDeleted += ds.groupsDeleted
+            delTotal.groupsSkippedAfterApproval += ds.groupsSkippedAfterApproval
             delTotal.approved = delTotal.approved || ds.approved
             if let derr {
+                if derr == .cancelled {
+                    code = .interrupted
+                    reason = derr.description
+                    break
+                }
                 // 이 그룹만 차단된 경우(관계 불명확 등)는 원본을 남기고 계속한다.
                 let onlyBlocked = ds.candidateGroups == 0 && !ds.blocked.isEmpty && ds.stopReason == "No deletion candidates"
                     || (ds.groupsSkippedAfterApproval > 0 && ds.stopReason == nil)
@@ -446,6 +458,11 @@ public final class MediaApp {
             }
         }
         copyTotal.notAttempted = plan.files.count - copyTotal.committed - copyTotal.alreadyCommitted - copyTotal.failed
+        // Include late removal events once, after the last group.
+        let removed = session.changes.removedHandles
+        delTotal.removalEventsConfirmed = ctx.store.manifest.records.lazy
+            .filter { $0.state == .deleted }.compactMap { mapping[$0.id] }
+            .filter { removed.contains($0) }.count
         delTotal.stopReason = reason
         do { try ctx.store.checkpoint(full: true) } catch {
             if code == .success { code = .destination; reason = "Failed to save manifest: \(error)" }
@@ -560,7 +577,7 @@ public final class MediaApp {
                                controlAuthorization: control, command: "delete")
         del.postDeleteSettle = postDeleteSettle
         del.autoDeleteDeviceID = o.autoDeleteDeviceID
-        del.preferFingerprint = !o.fullVerify
+        del.preferFingerprint = o.preferFingerprint && !o.fullVerify
         del.trustTransfer = o.trustTransfer
         let (ds, derr) = await del.run(mapping: mapping, dryRun: o.dryRun)
         emitSummary(runID: store.runID, root: root, copy: nil, delete: ds, reason: derr?.description, json: o.json)

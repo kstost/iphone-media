@@ -87,6 +87,7 @@ public final class ImageCaptureDeviceProvider: NSObject, DeviceProvider, ICDevic
             self.moreComing = moreComing
             guard let camera = device as? ICCameraDevice else { return }
             let key = deviceInfo(for: camera).deviceKey
+            logDetail("device added: \(camera.name ?? "?") [\(key)] transport \(camera.transportType ?? "?"), moreComing \(moreComing)")
             self.cameras[key] = camera
             self.lastAddAt = Date()
         }
@@ -94,6 +95,7 @@ public final class ImageCaptureDeviceProvider: NSObject, DeviceProvider, ICDevic
 
     nonisolated public func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
         onMain {
+            logDetail("device removed: \(device.name ?? "?")")
             self.cameras = self.cameras.filter { $0.value !== device }
             for s in self.sessions where s.camera === device { s.markDisconnected("Device removed") }
         }
@@ -111,10 +113,40 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
     var allowEarlyCopy = false
     private var certification: CatalogScan.Result = .uncertified("not yet checked")
     var checkPending: Bool { if case .pending = certification { return true } else { return false } }
+    /// Full scan started in the background when copying begins early (result applied in finishCheck).
+    private var deferredScan: (task: Task<CatalogScan.Result, Never>, deadline: Date)?
+    /// Device object IDs matched by path in a certified scan (ImageCaptureCore may report 0).
+    private var resolvedIDs: [ObjectIdentifier: UInt32] = [:]
 
     func finishCheck(timeout: TimeInterval, progress: ((String) -> Void)?) async {
         guard case .pending(let version) = certification else { return }
+        if let scan = deferredScan {
+            deferredScan = nil
+            let result = await scan.task.value
+            apply(result, version: version, deadline: scan.deadline)
+            return
+        }
         await checkCatalog(mode: .deferred(version), deadline: Date().addingTimeInterval(timeout), progress: progress)
+    }
+
+    private var deferredScanDone = false
+    var checkReady: Bool { !checkPending || deferredScan == nil || deferredScanDone }
+
+    private func startDeferredScan(version: Int, deadline: Date, progress: ((String) -> Void)?) {
+        deferredScanDone = false
+        let task = Task { @MainActor [weak self] () -> CatalogScan.Result in
+            guard let self else { return .uncertified("Session closed") }
+            let result = await CatalogScan.check(self, mode: .deferred(version), deadline: deadline, progress: progress)
+            self.deferredScanDone = true
+            return result
+        }
+        deferredScan = (task, deadline)
+    }
+
+    func assignObjectIDs(_ ids: [String: UInt32]) {
+        for (handle, id) in ids {
+            if let f = files[handle] { resolvedIDs[ObjectIdentifier(f)] = id }
+        }
     }
 
     let camera: ICCameraDevice
@@ -132,6 +164,8 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
     private var nextHandle = 0
     private(set) var changes = CatalogChanges()
     private var restricted = false
+    private var initialAdds = 0
+    private func allReceivedItemsCount() -> Int { receivedItemCount() }
 
     init(camera: ICCameraDevice, device: DeviceInfo) {
         self.camera = camera
@@ -160,18 +194,21 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
                 onMain {
                     if let error {
                         let msg = error.localizedDescription
+                        logDetail("session open failed: \(error) (restricted \(self.camera.isAccessRestrictedAppleDevice || self.restricted))")
                         let locked = self.camera.isAccessRestrictedAppleDevice || self.restricted
                             || msg.localizedCaseInsensitiveContains("unlock") || msg.contains("잠금")
                         done(.failure(locked ? MediaError.locked("Failed to open session: \(msg)")
                                              : MediaError.device("Failed to open session: \(msg)")))
                     }
-                    else { self.sessionOpen = true; done(.success(())) }
+                    else { self.sessionOpen = true; logDetail("session opened: \(self.device.name) [\(self.device.deviceKey)], generation \(self.generation)"); done(.success(())) }
                 }
             }
         }
     }
 
     func close() async {
+        deferredScan?.task.cancel()
+        deferredScan = nil
         guard sessionOpen else { return }
         _ = try? await awaitCallback(timeout: 10, stage: "close session") { (done: @escaping (Result<Void, Error>) -> Void) in
             camera.requestCloseSession(options: nil) { _ in onMain { done(.success(())) } }
@@ -204,8 +241,9 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
 
         let mode: CatalogScan.Mode = certify ? (allowEarlyCopy ? .allowEarlyCopy : .verify) : .copyOnly
         await checkCatalog(mode: mode, deadline: deadline, progress: progress)
-        if checkPending {
-            progress?("  Catalog handles matched. Copying first; full verification required before deletion.")
+        if case .pending(let version) = certification {
+            startDeferredScan(version: version, deadline: deadline, progress: progress)
+            progress?("  Copying starts now; the full catalog check runs in the background and must pass before any deletion.")
         } else if certify {
             progress?("  Catalog: \(catalogCertificationNote)")
         }
@@ -222,8 +260,14 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
         certification = .uncertified("Verification in progress")
         let version = catalogVersion
         let result = await CatalogScan.check(self, mode: mode, deadline: deadline, progress: progress)
+        apply(result, version: version, deadline: deadline)
+    }
+
+    // The scan itself requires the received catalog to stay unchanged from its snapshot to the
+    // final device query; additions before that snapshot are expected.
+    private func apply(_ result: CatalogScan.Result, version: Int, deadline: Date) {
         if case .certified = result {
-            guard version == catalogVersion, isConnected, !isAccessRestricted, !Task.isCancelled, Date() < deadline else {
+            guard isConnected, !isAccessRestricted, !Task.isCancelled, Date() < deadline else {
                 certification = .uncertified("Catalog verification interrupted or invalidated")
                 return
             }
@@ -280,7 +324,9 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
 
     // Keep duplicate and invalid IDs visible so the fast path rejects them.
     func receivedObjectHandles() -> [UInt32] {
-        allReceivedItems().map(\.ptpObjectHandle)
+        allReceivedItems().map { item in
+            item.ptpObjectHandle != 0 ? item.ptpObjectHandle : (resolvedIDs[ObjectIdentifier(item)] ?? 0)
+        }
     }
 
     /// ImageCaptureCore가 전달한 서로 다른 항목(폴더 포함) 수.
@@ -369,7 +415,7 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
                 creationDate: f.exifCreationDate ?? f.fileCreationDate ?? f.creationDate,
                 modificationDate: f.fileModificationDate ?? f.modificationDate,
                 uti: f.uti,
-                ptpObjectHandle: f.ptpObjectHandle == 0 ? nil : f.ptpObjectHandle,
+                ptpObjectHandle: f.ptpObjectHandle != 0 ? f.ptpObjectHandle : resolvedIDs[ObjectIdentifier(f)],
                 fingerprint: f.fingerprint,
                 groupUUID: f.groupUUID,
                 relatedUUID: f.relatedUUID,
@@ -509,6 +555,7 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
                         }
                     }
                     for (h, reason) in failedByCallback { outcome.failed[h] = reason }
+                    logDetail("ICC delete completion: results \(results.map { "\($0.key.rawValue): \($0.value.count)" }), error \(error.map { "\($0)" } ?? "none")")
                     done(.success(outcome))
                 }
             })
@@ -519,21 +566,24 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
     // MARK: ICDeviceDelegate
 
     nonisolated func didRemove(_ device: ICDevice) {
-        onMain { self.markDisconnected("Device removed") }
+        onMain { logDetail("session device removed (disconnected)"); self.markDisconnected("Device removed") }
     }
 
     nonisolated func device(_ device: ICDevice, didOpenSessionWithError error: Error?) {}
 
     nonisolated func device(_ device: ICDevice, didCloseSessionWithError error: Error?) {
-        onMain { self.sessionOpen = false }
+        onMain { logDetail("session closed\(error.map { ": \($0)" } ?? "")"); self.sessionOpen = false }
     }
 
-    nonisolated func device(_ device: ICDevice, didEncounterError error: Error?) {}
+    nonisolated func device(_ device: ICDevice, didEncounterError error: Error?) {
+        onMain { logDetail("device error: \(error.map { "\($0)" } ?? "unknown")") }
+    }
 
     // MARK: ICCameraDeviceDelegate
 
     nonisolated func deviceDidBecomeReady(withCompleteContentCatalog device: ICCameraDevice) {
         onMain {
+            logDetail("catalog completion event: \(self.allReceivedItemsCount()) items received so far")
             self.catalogComplete = true
             let waiters = self.catalogWaiters
             self.catalogWaiters.removeAll()
@@ -545,13 +595,22 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
         onMain {
             // 스냅샷 확정 이전의 추가는 초기 열거로 보고, 이후의 추가만 변경으로 센다.
             self.catalogVersion += 1
-            if self.snapshotTaken { self.changes.addedCount += items.count }
+            if self.snapshotTaken {
+                self.changes.addedCount += items.count
+                logDetail("items added after snapshot: \(items.map { $0.name ?? "?" })")
+            } else {
+                self.initialAdds += items.count
+                if self.initialAdds / 1000 != (self.initialAdds - items.count) / 1000 {
+                    logDetail("catalog items received: \(self.initialAdds)")
+                }
+            }
         }
     }
 
     nonisolated func cameraDevice(_ camera: ICCameraDevice, didRemove items: [ICCameraItem]) {
         onMain {
             self.catalogVersion += 1
+            logDetail("items removed\(self.snapshotTaken ? "" : " (before snapshot)"): \(items.map { $0.name ?? "?" })")
             guard self.snapshotTaken else { return }
             for item in items {
                 if let f = item as? ICCameraFile, let h = self.handleOf[ObjectIdentifier(f)] {
@@ -566,6 +625,7 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
     nonisolated func cameraDevice(_ camera: ICCameraDevice, didRenameItems items: [ICCameraItem]) {
         onMain {
             self.catalogVersion += 1
+            logDetail("items renamed: \(items.map { $0.name ?? "?" })")
             if self.snapshotTaken { self.changes.renamedCount += items.count }
         }
     }
@@ -579,11 +639,35 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
     nonisolated func cameraDevice(_ camera: ICCameraDevice, didReceivePTPEvent eventData: Data) {}
 
     nonisolated func cameraDeviceDidRemoveAccessRestriction(_ device: ICDevice) {
-        onMain { self.restricted = false }
+        onMain { logDetail("access restriction removed (unlocked)"); self.restricted = false }
     }
 
     nonisolated func cameraDeviceDidEnableAccessRestriction(_ device: ICDevice) {
-        onMain { self.restricted = true }
+        onMain { logDetail("access restriction enabled (locked)"); self.restricted = true }
+    }
+}
+// MARK: - Raw PTP diagnostics (read-only)
+
+extension ImageCaptureSession: PTPProbing {
+    func waitForCatalogEvent(timeout: TimeInterval) async throws {
+        if catalogComplete { return }
+        try await awaitCallback(timeout: timeout, stage: "wait for catalog completion") { (done: @escaping (Result<Void, Error>) -> Void) in
+            if catalogComplete { done(.success(())) } else { catalogWaiters.append(done) }
+        }
+    }
+
+    func sendPTP(code: UInt16, params: [UInt32], timeout: TimeInterval) async throws -> (response: UInt16?, data: Data) {
+        let command = PTP.command(code: code, params: params)
+        return try await awaitCallback(timeout: timeout, stage: String(format: "PTP 0x%04X", code)) { (done: @escaping (Result<(response: UInt16?, data: Data), Error>) -> Void) in
+            camera.requestSendPTPCommand(command, outData: nil) { data, response, error in
+                let payload: Data? = data
+                let resp: Data? = response
+                onMain {
+                    if let error { done(.failure(error)); return }
+                    done(.success((response: PTP.responseCode(resp), data: payload ?? Data())))
+                }
+            }
+        }
     }
 }
 #endif

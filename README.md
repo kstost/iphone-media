@@ -14,15 +14,15 @@ The release file `iphone-media-<version>-macos.zip` contains a Developer ID–si
 
 ```bash
 cd ~/Downloads
-shasum -a 256 -c iphone-media-0.1.0-macos.zip.sha256
+shasum -a 256 -c iphone-media-0.2.0-macos.zip.sha256
 ```
 
-`iphone-media-0.1.0-macos.zip: OK` means the file has not been altered.
+`iphone-media-0.2.0-macos.zip: OK` means the file has not been altered.
 
 **2. Unzip**
 
 ```bash
-unzip iphone-media-0.1.0-macos.zip
+unzip iphone-media-0.2.0-macos.zip
 ```
 
 **3a. Install for your user only** (no administrator password, recommended)
@@ -47,7 +47,7 @@ sudo mv iphone-media /usr/local/bin/
 
 ```bash
 which iphone-media
-iphone-media --version      # e.g. iphone-media 0.1.0 (build 1)
+iphone-media --version      # e.g. iphone-media 0.2.0 (build 4)
 iphone-media --help         # full usage
 ```
 
@@ -144,7 +144,7 @@ Choose at most one verification option. Full verification can take longer on lar
 
 | Area | Behavior |
 |---|---|
-| Catalog completeness | For `move`, an exact match of object handles allows copying to start early. Before any deletion, `move` and `delete` read each PTP object and any missing parent folders once per scan, check unique paths, object IDs and available sizes against the same catalog used for planning, then query the full handle list again. A change during verification, a missing path, or a mismatch blocks deletion for the run. With `move --each`, deferred verification runs after the first group is copied. |
+| Catalog completeness | `move` runs the full check first and copies and deletes only after it passes; if it fails, `move` stops without copying anything (use `copy` to back up without deleting). The check reads every PTP object (and any missing parent folders) once, and requires each file the iPhone reports to appear in the received catalog with the same folder path, name and size, with the same total count and no duplicate paths; then it queries the full handle list again. ImageCaptureCore may report object ID 0 for every item (seen with iOS 27); in that case the device IDs are taken from this path match and used by the later deletion checks. Items ImageCaptureCore delivers late during the check are included, because the match uses the final received catalog; a change to the device handle list, a change to the received catalog during the final check, a missing path or a mismatch fails the check. Files of types ImageCaptureCore never exposes (currently `.DAT`, e.g. a 23 KB `STYEA1697.DAT` seen in `DCIM`) are left out of the match, listed in the output on every run, and never deleted by this tool; the per-group removal check after each deletion still stops the run if any other object disappears. On a library of about 18,700 objects the check takes about 4 minutes (the iPhone answers about 75–80 object queries per second and does not support bulk listing). |
 | Grouping | Files are grouped only by API relationships (sidecars, paired RAW, group/related UUID). Files related only by file name are **copied but never deleted**. |
 | Download | Per-file staging, `deleteAfterSuccessfulDownload: false`, returned file name validated, 120 s no-progress timeout, up to 2 retries, failed attempts quarantined (not deleted). |
 | Commit | `F_FULLFSYNC` → `renamex_np(RENAME_EXCL)` (no overwrite) → directory sync → re-hash of the final file (V2). |
@@ -168,6 +168,26 @@ Choose at most one verification option. Full verification can take longer on lar
 Running the same command again never overwrites existing backups; identical files are accepted as already present.
 
 Keep the backup folder outside any working folder you might delete (for example `~/Pictures/iphone-backup` or an external drive), and keep a second copy of important photos.
+
+## Log file
+
+Every run of a command writes `~/.iphone-media/log.txt` (folder mode 700, file mode 600). Each line has a timestamp and a tag:
+
+- `START` / `END`: version, arguments, OS, exit code and duration.
+- `INFO` / `OUT`: everything printed on screen.
+- `DETAIL`: what is not printed, including the following:
+  - options and the plan
+  - device and session events, including lock and unlock
+  - ImageCaptureCore catalog events
+  - catalog-check counts and result
+  - each download (time, size, SHA-256, final path)
+  - source checks
+  - backup re-hashes
+  - each delete request, the device response, and the post-delete inventory audit
+- `PROMPT` / `INPUT`: confirmation prompts and what was typed.
+- `SIGNAL`: Ctrl+C.
+
+Per-object PTP queries during the catalog check (about 18,700 per run) are summarized rather than logged one by one. When the file grows past 50 MB it is renamed to `log.1.txt` and a new one is started. `--help` and `--version` are not logged.
 
 ## Building from source
 
@@ -273,7 +293,7 @@ dist/iphone-media --version
 
 ## Out of scope
 
-Originals stored only in iCloud, hidden or locked albums, albums, favorites, edit history, and emptying **Recently Deleted** are not handled. **Treat deletion as permanent. Recovery from Recently Deleted is not guaranteed.** If iCloud Photos is enabled, deletions propagate to iCloud and your other devices.
+Originals stored only in iCloud, hidden or locked albums, albums, favorites, edit history, and emptying **Recently Deleted** are not handled. **Deletion is permanent: items deleted over USB do not go to Recently Deleted** (checked on iOS 27.2.1). If iCloud Photos is enabled, deletions propagate to iCloud and your other devices.
 
 ## Exit codes
 

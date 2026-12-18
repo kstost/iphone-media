@@ -7,9 +7,9 @@
     <key>CFBundleName</key>
     <string>iphone-media</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>4</string>
     <key>NSCameraUsageDescription</key>
     <string>USB로 연결된 iPhone의 사진과 동영상을 백업하고, 검증된 항목에 한해 사용자가 승인한 경우 삭제하기 위해 접근합니다.</string>
 </dict>

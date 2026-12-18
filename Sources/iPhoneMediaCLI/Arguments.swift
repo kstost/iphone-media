@@ -2,7 +2,7 @@ import Foundation
 import MediaCore
 
 enum Arguments {
-    static let commands: Set<String> = ["devices", "list", "plan", "copy", "verify", "move", "delete", "resume"]
+    static let commands: Set<String> = ["devices", "ptp-info", "list", "plan", "copy", "verify", "move", "delete", "resume"]
 
     static let usage = """
     iphone-media — back up photos and videos from a USB-connected iPhone to a Mac or
@@ -26,6 +26,12 @@ enum Arguments {
           first 4+ characters, or the device name) to --device in later commands. The last
           4 characters of the device key are the value for --auto-delete.
           e.g. iphone-media devices
+
+      ptp-info [--device <ID>]
+          Read-only diagnostics. Asks the device which PTP operations it supports
+          (GetDeviceInfo), times GetObjectHandles and a sample of GetObjectInfo calls, and
+          tries one bulk GetObjectPropList request. Copies and deletes nothing.
+          e.g. iphone-media ptp-info --device 4705
 
       list [--device <ID>] [selection options]
           Shows the files exposed over USB, grouped by related files (Live Photo, RAW+JPEG,
@@ -96,7 +102,7 @@ enum Arguments {
       --discovery-timeout <s>   Device discovery time (default 30).
       --session-timeout <s>     Session open time (default 60).
       -h, --help                Show this help.
-      -v, --version             Print the version (e.g. iphone-media 0.1.0 (build 1)).
+      -v, --version             Print the version (e.g. iphone-media 0.2.0 (build 4)).
 
     ────────────────────────────────────────────────────────────────────────
     SELECTION OPTIONS (list / plan / copy / move — by group of related files, combinable)
@@ -140,9 +146,12 @@ enum Arguments {
     ALWAYS CHECKED BEFORE DELETING (any failure skips that group or the whole run)
     ────────────────────────────────────────────────────────────────────────
       • iPhone catalog completeness: every file the iPhone reports over PTP (folder, name,
-        size) is checked, file by file, against the received catalog. If this cannot be
-        established, the run only copies.
-        (The iPhone is queried once per file, so move/delete may take minutes to start.)
+        size) is checked, file by file, against the received catalog. move runs this check
+        first and copies/deletes only after it passes; if it fails, move stops without
+        copying anything (use copy to back up without deleting). delete stops as well.
+        (The iPhone is queried once per file: about 4 minutes for ~18,700 objects.)
+        .DAT files, which ImageCaptureCore never exposes, are left out of this match,
+        listed in the output, and never deleted.
       • Backup re-hash matches the record, and the device did not store the file under a
         different name or format
       • Right before deleting, the group's members in the iPhone's latest catalog match the
@@ -158,6 +167,9 @@ enum Arguments {
       <dest>/.iphone-media/manifests/<RUN_ID>.json   run record (per-file state, hash, verification method)
       <dest>/.iphone-media/logs/<RUN_ID>.jsonl       state-change log
       <dest>/.iphone-media/quarantine/                failed temporary files (kept, not deleted)
+      ~/.iphone-media/log.txt                         operation log of every run: screen output plus
+                                                      device, catalog, transfer, hash and delete
+                                                      details (rotated to log.1.txt at 50 MB)
       Running the same command again never overwrites existing backups; identical files are
       left as they are.
 
@@ -165,7 +177,7 @@ enum Arguments {
     CAUTIONS
     ────────────────────────────────────────────────────────────────────────
       • If iCloud Photos is on, deletions propagate to iCloud and your other devices.
-      • Treat deletion as permanent. Recovery from Recently Deleted is not guaranteed.
+      • Deletion is permanent: items deleted over USB do not go to Recently Deleted.
       • After each deletion the tool checks the iPhone object list. Missing unrelated
         objects or uncertain results stop further deletion. No delete is retried automatically.
       • Originals stored only in iCloud, Hidden/Locked albums, and albums, favorites or edit

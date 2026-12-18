@@ -40,6 +40,103 @@ final class CatalogScanTests: XCTestCase {
         XCTAssertEqual(CatalogReconciler.reconcile(device: files, received: ["DCIM/A.MOV": 43]).sizeMismatch.count, 1)
     }
 
+    // iOS reports the storage ID as the parent of top-level folders (seen on a real
+    // iPhone: object 1 -> parent 0x00010001, GetObjectInfo on it returns 0x2009).
+    @MainActor func testStorageIDParentIsRootWithoutQuery() async throws {
+        let storage: UInt32 = 0x0001_0001
+        var calls: [UInt32] = []
+        let infos = try await CatalogScan.read([1, 2, 3], deadline: .distantFuture) { h, _ in
+            calls.append(h)
+            switch h {
+            case 1: return Self.item("DCIM", storage, folder: true, storage: storage)
+            case 2: return Self.item("100APPLE", 1, folder: true, storage: storage)
+            default: return Self.item("IMG_0001.HEIC", 2, storage: storage)
+            }
+        }
+        XCTAssertFalse(calls.contains(storage))
+        let result = CatalogReconciler.deviceFiles(infos)
+        XCTAssertTrue(result.unresolved.isEmpty)
+        XCTAssertEqual(result.files.map(\.path), ["DCIM/100APPLE/IMG_0001.HEIC"])
+    }
+
+    // Seen on a real iPhone: storage 65540 is also the handle of an ordinary file.
+    @MainActor func testStorageIDThatIsAlsoAFileHandleIsRoot() async throws {
+        let storage: UInt32 = 65540
+        let infos = try await CatalogScan.read([storage, 56093, 56094], deadline: .distantFuture) { h, _ in
+            switch h {
+            case 56092: return Self.item("DCIM", storage, folder: true, storage: storage)
+            case 56093: return Self.item("202612_a", 56092, folder: true, storage: storage)
+            case storage: return Self.item("IMG_9999.HEIC", 56093, storage: storage)
+            default: return Self.item("CPTF4508.MP4", 56093, storage: storage)
+            }
+        }
+        let result = CatalogReconciler.deviceFiles(infos)
+        XCTAssertTrue(result.unresolved.isEmpty)
+        XCTAssertEqual(Set(result.files.map(\.path)), ["DCIM/202612_a/CPTF4508.MP4", "DCIM/202612_a/IMG_9999.HEIC"])
+    }
+
+    @MainActor func testStorageIDThatIsAlsoAFolderHandleIsAmbiguous() async {
+        let storage: UInt32 = 65540
+        do {
+            _ = try await CatalogScan.read([storage, 56094], deadline: .distantFuture) { h, _ in
+                switch h {
+                case 56092: return Self.item("DCIM", storage, folder: true, storage: storage)
+                case storage: return Self.item("Other", 0, folder: true, storage: storage)
+                default: return Self.item("A.MOV", 56092, storage: storage)
+                }
+            }
+            XCTFail("Unexpected success")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("Ambiguous"), "\(error)")
+        }
+    }
+
+    @MainActor func testStorageIDParentOnOtherStorageIsNotRoot() async {
+        do {
+            _ = try await CatalogScan.read([1], deadline: .distantFuture) { h, _ in
+                if h == 1 { return Self.item("A.MOV", 0x0001_0001, storage: 0x0002_0001) }
+                throw CatalogScan.Failure("PTP response code 0x2009")
+            }
+            XCTFail("Unexpected success")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("0x2009"))
+        }
+    }
+
+    func testParseDeviceInfoAndStringPropList() throws {
+        func u16(_ v: UInt16) -> [UInt8] { [UInt8(v & 0xff), UInt8(v >> 8)] }
+        func u32(_ v: UInt32) -> [UInt8] { (0..<4).map { UInt8((v >> (8 * UInt32($0))) & 0xff) } }
+        func str(_ s: String) -> [UInt8] {
+            if s.isEmpty { return [0] }
+            let units = Array(s.utf16) + [0]
+            return [UInt8(units.count)] + units.flatMap(u16)
+        }
+        func arr(_ v: [UInt16]) -> [UInt8] { u32(UInt32(v.count)) + v.flatMap(u16) }
+        let body = u16(100) + u32(6) + u16(110) + str("microsoft.com: 1.0") + u16(0)
+            + arr([0x1001, 0x1007, 0x1008]) + arr([0x4002]) + arr([]) + arr([]) + arr([0x3801])
+            + str("Apple Inc.") + str("iPhone") + str("26.0") + str("SERIAL")
+        let info = try PTP.parseDeviceInfo(Data(body))
+        XCTAssertEqual(info.operations, [0x1001, 0x1007, 0x1008])
+        XCTAssertEqual(info.model, "iPhone")
+        XCTAssertEqual(info.vendorExtensionDesc, "microsoft.com: 1.0")
+        XCTAssertThrowsError(try PTP.parseDeviceInfo(Data(body.prefix(20))))
+
+        let list = u32(2) + u32(7) + u16(0xDC07) + u16(0xFFFF) + str("IMG_1.HEIC")
+            + u32(8) + u16(0xDC07) + u16(0xFFFF) + str("IMG_2.MOV")
+        let parsed = PTP.parseStringPropList(Data(list))
+        XCTAssertEqual(parsed.map(\.handle), [7, 8])
+        XCTAssertEqual(parsed.map(\.value), ["IMG_1.HEIC", "IMG_2.MOV"])
+        XCTAssertEqual(PTP.leadingCount(Data(list)), 2)
+
+        let mixed = u32(3) + u32(7) + u16(0xDC04) + u16(0x0008) + u32(1234) + u32(0)
+            + u32(7) + u16(0xDC0B) + u16(0x0006) + u32(0x921E)
+            + u32(7) + u16(0xDC07) + u16(0xFFFF) + str("A.MOV")
+        let p = PTP.parsePropList(Data(mixed))
+        XCTAssertTrue(p.complete)
+        XCTAssertEqual(p.elements.map(\.value), [.uint(1234), .uint(0x921E), .string("A.MOV")])
+        XCTAssertFalse(PTP.parsePropList(Data(mixed.dropLast(3))).complete)
+    }
+
     @MainActor func testBadParentStopsEarly() async {
         for mode in 0...4 {
             var calls = 0
@@ -87,9 +184,14 @@ final class CatalogScanTests: XCTestCase {
         func deviceObjectInfo(_ handle: UInt32) async throws -> PTPObjectInfo {
             infoCalls.append(handle)
             afterInfo?(handle)
-            return handle == 8 ? item("DCIM", 0, folder: true) : item(String(handle), 8)
+            if handle == 8 { return item("DCIM", 0, folder: true) }
+            return item(datHandles.contains(handle) ? "\(handle).DAT" : String(handle), 8)
         }
 
+        var datHandles: Set<UInt32> = []
+        var assigned: [String: UInt32] = [:]
+        var withoutIDs = false
+        func assignObjectIDs(_ ids: [String: UInt32]) { assigned = ids }
         func receivedObjectHandles() -> [UInt32] { received }
         func receivedItemCount() -> Int { countCalls += 1; return received.count }
         var extra: [SourceFile] = []
@@ -98,17 +200,20 @@ final class CatalogScanTests: XCTestCase {
             return files.map { path, size in
                 let name = (path as NSString).lastPathComponent
                 return SourceFile(handle: path, name: name, folderPath: ["DCIM"], size: size,
-                                  creationDate: nil, ptpObjectHandle: UInt32(name))
+                                  creationDate: nil, ptpObjectHandle: withoutIDs ? nil : UInt32(name))
             } + extra
         }
     }
 
-    @MainActor func testMismatchedPlanningHandlesReuseOpeningListAndSharedParent() async {
+    // Mismatched IDs still copy first; deletion waits for the full deferred scan.
+    @MainActor func testMismatchedPlanningHandlesCopyFirstThenVerify() async {
         let s = Source()
         s.received = [1, 2, 8]
-        let result = await CatalogScan.check(s, mode: .allowEarlyCopy, deadline: .distantFuture)
+        let first = await CatalogScan.check(s, mode: .allowEarlyCopy, deadline: .distantFuture)
+        XCTAssertEqual(first, .pending(1))
+        XCTAssertTrue(s.infoCalls.isEmpty)
+        let result = await CatalogScan.check(s, mode: .deferred(1), deadline: .distantFuture)
         XCTAssertEqual(result, .certified(2))
-        XCTAssertEqual(s.handleCalls, 2)
         XCTAssertEqual(s.infoCalls, [1, 8, 2])
         XCTAssertEqual(s.pathCalls, 1)
     }
@@ -138,9 +243,98 @@ final class CatalogScanTests: XCTestCase {
         XCTAssertEqual(s.infoCalls, [1, 8, 2])
     }
 
+    // iOS 27 + macOS: ImageCaptureCore reports object ID 0 for every item.
+    @MainActor func testWithoutImageCaptureIDsMatchesByPathAndAssignsDeviceIDs() async {
+        let s = Source()
+        s.withoutIDs = true
+        s.received = [0, 0, 0]
+        let first = await CatalogScan.check(s, mode: .allowEarlyCopy, deadline: .distantFuture)
+        XCTAssertEqual(first, .pending(1))
+        XCTAssertTrue(s.infoCalls.isEmpty)
+        let result = await CatalogScan.check(s, mode: .deferred(1), deadline: .distantFuture)
+        XCTAssertEqual(result, .certified(2))
+        XCTAssertEqual(s.assigned, ["DCIM/1": 1, "DCIM/2": 2])
+    }
+
+    @MainActor func testWithoutImageCaptureIDsStillBlocksMissingFileOrTooFewItems() async {
+        // Too few items: wait for the rest before planning; never plan from a partial catalog.
+        let s = Source()
+        s.withoutIDs = true
+        s.received = [0]
+        let arrival = Task { @MainActor in
+            try await Task.sleep(nanoseconds: 600_000_000)
+            s.received.append(0)
+            s.catalogVersion += 1
+        }
+        let early = await CatalogScan.check(s, mode: .allowEarlyCopy, deadline: Date().addingTimeInterval(5))
+        _ = await arrival.result
+        XCTAssertEqual(early, .pending(2))
+        XCTAssertTrue(s.infoCalls.isEmpty)
+        s.received = [0]
+        let stuck = await CatalogScan.check(s, mode: .allowEarlyCopy, deadline: Date().addingTimeInterval(0.5))
+        guard case .uncertified = stuck else { return XCTFail("Partial catalog must not be planned: \(stuck)") }
+
+        let t = Source()
+        t.withoutIDs = true
+        t.files["DCIM/2"] = nil
+        t.files["DCIM/9"] = 42 // same count, different name
+        let result = await CatalogScan.check(t, mode: .verify, deadline: .distantFuture)
+        guard case .uncertified(let reason) = result else { return XCTFail("Expected rejection") }
+        XCTAssertTrue(reason.contains("Missing path"), reason)
+        XCTAssertTrue(t.assigned.isEmpty)
+    }
+
+    // Seen on a real iPhone: ImageCaptureCore had only about half the files after the scan.
+    @MainActor func testWaitsForLateDeliveryAfterScanThenMatches() async {
+        let s = Source()
+        s.files.removeValue(forKey: "DCIM/2")
+        let late = Task { @MainActor in
+            try await Task.sleep(nanoseconds: 1_500_000_000)
+            s.files["DCIM/2"] = 42
+            s.catalogVersion += 1
+        }
+        var messages: [String] = []
+        let result = await CatalogScan.check(s, mode: .verify, deadline: Date().addingTimeInterval(10)) { messages.append($0) }
+        _ = await late.result
+        XCTAssertEqual(result, .certified(2))
+        XCTAssertTrue(messages.contains { $0.contains("1 of 2 files") }, "\(messages)")
+
+        let t = Source()
+        t.files.removeValue(forKey: "DCIM/2")
+        let stuck = await CatalogScan.check(t, mode: .verify, deadline: Date().addingTimeInterval(1.5))
+        guard case .uncertified(let reason) = stuck else { return XCTFail("Incomplete delivery must not certify") }
+        XCTAssertTrue(reason.contains("deadline"), reason)
+    }
+
+    // User decision: .DAT files (not exposed by ImageCaptureCore) are left out of the match.
+    @MainActor func testDATFileOnDeviceIsReportedButNotRequired() async {
+        let s = Source()
+        s.handles = [1, 2, 3]
+        s.datHandles = [3]
+        var messages: [String] = []
+        let result = await CatalogScan.check(s, mode: .verify, deadline: Date().addingTimeInterval(5)) { messages.append($0) }
+        XCTAssertEqual(result, .certified(2))
+        XCTAssertTrue(messages.contains { $0.contains("DCIM/3.DAT") && $0.contains("Not matched") }, "\(messages)")
+        XCTAssertEqual(s.assigned.count, 2)
+
+        // A .DAT that ImageCaptureCore does expose is matched and gets its device ID.
+        let t = Source()
+        t.handles = [1, 2, 3, 4]
+        t.datHandles = [3, 4]
+        t.files["DCIM/3.DAT"] = 42
+        messages = []
+        let exposed = await CatalogScan.check(t, mode: .verify, deadline: Date().addingTimeInterval(5)) { messages.append($0) }
+        XCTAssertEqual(exposed, .certified(3))
+        XCTAssertEqual(t.assigned["DCIM/3.DAT"], 3)
+        XCTAssertTrue(messages.contains { $0.contains("DCIM/4.DAT") && $0.contains("Not matched") }, "\(messages)")
+        XCTAssertFalse(messages.contains { $0.contains("DCIM/3.DAT") && $0.contains("Not matched") })
+        XCTAssertTrue(CatalogScan.ignoredInMatch("DCIM/A/STYEA1697.DAT"))
+        XCTAssertFalse(CatalogScan.ignoredInMatch("DCIM/A/IMG_1.MOV"))
+    }
+
     @MainActor func testExpiredDeadlineOrStalePlanSkipsAllQueries() async {
         let s = Source()
-        for (mode, deadline) in [(CatalogScan.Mode.verify, Date.distantPast), (.deferred(0), .distantFuture)] {
+        for (mode, deadline) in [(CatalogScan.Mode.verify, Date.distantPast), (.deferred(0), .distantPast)] {
             let result = await CatalogScan.check(s, mode: mode, deadline: deadline)
             guard case .uncertified = result else { return XCTFail("Unexpected result \(result)") }
         }
@@ -148,17 +342,23 @@ final class CatalogScanTests: XCTestCase {
         XCTAssertTrue(s.infoCalls.isEmpty)
     }
 
-    @MainActor func testParentChangeAbortsImmediatelyWithoutRestart() async {
+    // Late ImageCaptureCore arrivals during the scan are fine: reconciliation uses the final
+    // received catalog. A late extra file the device does not list still blocks.
+    @MainActor func testLateArrivalsDuringScanUseFinalCatalog() async {
         for mode in [CatalogScan.Mode.verify, .deferred(1)] {
             let s = Source()
-            s.afterInfo = { [weak s] h in if h == 8 { s?.catalogVersion += 1 } }
+            s.files.removeValue(forKey: "DCIM/2")
+            s.afterInfo = { [weak s] h in
+                if h == 8 { s?.files["DCIM/2"] = 42; s?.catalogVersion += 1 }
+            }
             let result = await CatalogScan.check(s, mode: mode, deadline: .distantFuture)
-            guard case .uncertified(let reason) = result else { return XCTFail("Unexpected success") }
-            XCTAssertTrue(reason.contains("changed"))
-            XCTAssertEqual(s.infoCalls, [1, 8])
-            XCTAssertEqual(s.handleCalls, 1)
-            XCTAssertEqual(s.pathCalls, 0)
+            XCTAssertEqual(result, .certified(2))
+            XCTAssertEqual(s.infoCalls, [1, 8, 2])
         }
+        let t = Source()
+        t.afterInfo = { [weak t] h in if h == 8 { t?.files["DCIM/7"] = 42; t?.catalogVersion += 1 } }
+        let blocked = await CatalogScan.check(t, mode: .verify, deadline: .distantFuture)
+        guard case .uncertified = blocked else { return XCTFail("Extra received file must block") }
     }
 
     @MainActor func testFinalQueryStillRejectsChangedCatalogLockAndDisconnect() async {
@@ -182,7 +382,8 @@ final class CatalogScanTests: XCTestCase {
     @MainActor func testMissingPathAndWrongSizeBlockWithoutPolling() async {
         for size: Int64? in [nil, 43] {
             let s = Source()
-            if let size { s.files["DCIM/1"] = size } else { s.files.removeValue(forKey: "DCIM/1") }
+            // Same count, wrong name or wrong size: rejected at once, no waiting for delivery.
+            if let size { s.files["DCIM/1"] = size } else { s.files.removeValue(forKey: "DCIM/1"); s.files["DCIM/9"] = 42 }
             let result = await CatalogScan.check(s, mode: .verify, deadline: Date().addingTimeInterval(2))
             guard case .uncertified = result else { return XCTFail("Unexpected success") }
             XCTAssertEqual(s.pathCalls, 1)

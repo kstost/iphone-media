@@ -139,15 +139,18 @@ public final class TransferEngine {
             try ctx.store.update(record)
 
             let attemptDir = try ctx.stagingDir([record.id, "a\(record.attempts)"])
+            logDetail("transfer start: record \(record.id), source \(record.sourceName), session handle \(handle), expected \(record.expectedBytes.map(String.init) ?? "?") bytes, attempt \(record.attempts), staging \(attemptDir.path)")
             do {
                 let committed = try await attemptTransfer(record: record, handle: handle, stagingDir: attemptDir)
                 try? FileManager.default.removeItem(at: attemptDir.deletingLastPathComponent())
                 return committed
             } catch let e as MediaError {
                 ctx.quarantine(attemptDir, label: "\(record.id)-a\(record.attempts)")
+                logDetail("transfer stopped: record \(record.id): \(e)")
                 throw e
             } catch let e as AttemptFailure {
                 ctx.quarantine(attemptDir, label: "\(record.id)-a\(record.attempts)")
+                logDetail("transfer attempt failed: record \(record.id), retryable \(e.retryable): \(e.message)")
                 lastError = e.message
                 if !e.retryable { break }
             } catch {
@@ -161,6 +164,7 @@ public final class TransferEngine {
         }
         record.state = .copyFailed
         record.lastError = lastError
+        logDetail("transfer failed for good: record \(record.id): \(lastError)")
         try ctx.store.update(record)
         return record
     }
@@ -182,9 +186,12 @@ public final class TransferEngine {
     private func attemptTransfer(record initial: MediaRecord, handle: String, stagingDir: URL) async throws -> MediaRecord {
         var record = initial
         let returnedName: String
+        let downloadStarted = Date()
         do {
             returnedName = try await session.download(handle: handle, to: stagingDir, noProgressTimeout: noProgressTimeout)
+            logDetail(String(format: "download done: record %@ -> %@ in %.2fs", record.id, returnedName, Date().timeIntervalSince(downloadStarted)))
         } catch {
+            logDetail("download error: record \(record.id): \(error) (connected \(session.isConnected), restricted \(session.isAccessRestricted))")
             if !session.isConnected { throw MediaError.device("iPhone disconnected: \(error)") }
             if session.isAccessRestricted { throw MediaError.device("iPhone locked: \(error)") }
             if case MediaError.catalog(let m) = error { throw AttemptFailure(message: m, retryable: false) }
@@ -217,6 +224,7 @@ public final class TransferEngine {
             throw AttemptFailure(message: e.description, retryable: true)
         }
         let baseLevel: VerificationLevel = (!renamed && record.expectedBytes != nil) ? .v1 : .v0
+        logDetail("staged: record \(record.id), \(digest.bytes) bytes, sha256 \(digest.sha256), renamed by device \(renamed), level \(baseLevel.rawValue)")
         record.digest = digest
         record.verificationLevel = baseLevel
         record.state = .staged
@@ -261,6 +269,7 @@ public final class TransferEngine {
         guard again == digest else {
             throw AttemptFailure(message: "Final file hash mismatch", retryable: false)
         }
+        logDetail("committed: record \(record.id) at \(finalURL.path), re-read sha256 matches")
         record.relativePath = finalRel
         record.state = .verified
         try ctx.store.update(record)

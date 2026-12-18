@@ -46,6 +46,9 @@ final class FakeSession: CameraReading, CameraDeleting, DeferredCatalogCheck {
     var allowEarlyCopy = false
     var deferredResult: Bool?
     var checkPending = false
+    /// Background scan finishes once this many downloads have happened (0 = already done).
+    var checkReadyAfterDownloads = 0
+    var checkReady: Bool { !checkPending || downloadCount >= checkReadyAfterDownloads }
     func finishCheck(timeout: TimeInterval, progress: ((String) -> Void)?) async {
         guard checkPending else { return }
         checkPending = false

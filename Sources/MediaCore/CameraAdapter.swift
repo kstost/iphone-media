@@ -77,6 +77,16 @@ public protocol CameraDeleting: AnyObject {
 
 public typealias CameraSession = CameraReading & CameraDeleting
 
+/// Read-only raw PTP access for diagnostics (`ptp-info`). Never used for transfer or deletion.
+@MainActor
+public protocol PTPProbing: AnyObject {
+    /// Waits for the content-catalog completion event only (no reconciliation).
+    func waitForCatalogEvent(timeout: TimeInterval) async throws
+    /// Sends one PTP command with no data-out phase. Returns the response code (nil if the
+    /// response container was missing) and the data-in payload (possibly empty).
+    func sendPTP(code: UInt16, params: [UInt32], timeout: TimeInterval) async throws -> (response: UInt16?, data: Data)
+}
+
 @MainActor
 public protocol DeviceProvider: AnyObject {
     /// 콘텐츠(필수)와 제어(삭제 시) 권한을 확인·요청한다.

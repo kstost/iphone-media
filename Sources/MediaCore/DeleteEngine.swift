@@ -344,6 +344,7 @@ public final class DeleteEngine {
                 break
             }
 
+            logDetail("delete group \(group.id): files \(records.map { "\($0.sourceName) [\($0.id)]" }.joined(separator: ", ")), device object IDs \(targets.values.sorted())")
             var backups: [BackupIdentity] = []
             var verifyFailure: String?
             var hardStop = false
@@ -356,6 +357,7 @@ public final class DeleteEngine {
                 do {
                     let backup = try BackupIdentity(root: ctx.root, relativePath: path, digest: digest)
                     let d = try await IntegrityVerifier.digestOffMain(at: backup.url, expectedBytes: digest.bytes)
+                    logDetail("backup re-hash: \(backup.url.path): \(d.bytes) bytes, sha256 \(d.sha256) (recorded \(digest.sha256))")
                     if d != digest { verifyFailure = "\(r.sourceName): backup file hash does not match the record"; hardStop = true; break }
                     try backup.validate(root: ctx.root)
                     backups.append(backup)
@@ -394,6 +396,7 @@ public final class DeleteEngine {
                 summary.blocked.append(BlockedGroup(groupID: group.id, reasons: [verifyFailure]))
                 summary.groupsSkippedAfterApproval += 1
                 ctx.output.info("  Blocked: \(verifyFailure)")
+                logDetail("group \(group.id) blocked (hard stop \(hardStop)): \(verifyFailure)")
                 try? ctx.store.note("deleteBlocked", "\(group.id): \(verifyFailure)")
                 if hardStop {
                     summary.stopReason = "Verification mismatch; stopping all further deletions: \(verifyFailure)"
@@ -457,6 +460,7 @@ public final class DeleteEngine {
 
             let before = RemovalBaseline(session.changes, handles: handles)
             let deleteStarted = Date()
+            logDetail("delete request: group \(group.id), session handles \(handles), device object IDs \(handles.map { targets[$0].map(String.init) ?? "?" })")
             var outcome: DeleteOutcome
             do {
                 outcome = try await session.deleteFiles(handles: handles, timeout: deleteTimeout)
@@ -464,9 +468,12 @@ public final class DeleteEngine {
                 outcome = DeleteOutcome(callError: "\(error)")
             }
 
+            logDetail(String(format: "delete response after %.2fs: succeeded %@, failed %@, call error %@",
+                             Date().timeIntervalSince(deleteStarted), "\(outcome.succeeded.sorted())", "\(outcome.failed)", outcome.callError ?? "none"))
             let remaining: Set<UInt32>?
             do {
                 remaining = try await audit.confirm(outcome, targets: targets, settle: postDeleteSettle)
+                logDetail("delete audit: device now lists \(remaining?.count ?? -1) objects; targets still present: \(targets.values.filter { remaining?.contains($0) == true }.sorted())")
             } catch {
                 remaining = nil
                 summary.stopReason = "Cannot confirm deletion of \(group.id): \(error)"

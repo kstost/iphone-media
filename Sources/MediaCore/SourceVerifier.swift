@@ -25,6 +25,13 @@ public final class SourceVerifier {
     }
 
     public func verify(record: MediaRecord, handle: String) async -> Outcome {
+        let started = Date()
+        let outcome = await verifyInner(record: record, handle: handle)
+        logDetail(String(format: "source check: record %@ (%@): %@ in %.2fs", record.id, record.sourceName, "\(outcome)", Date().timeIntervalSince(started)))
+        return outcome
+    }
+
+    private func verifyInner(record: MediaRecord, handle: String) async -> Outcome {
         guard let digest = record.digest, let expected = record.expectedBytes, expected == digest.bytes else {
             return .unverifiable("No recorded hash/size, or mismatch")
         }

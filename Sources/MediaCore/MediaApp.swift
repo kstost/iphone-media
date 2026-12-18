@@ -49,6 +49,7 @@ public final class MediaApp {
     }
 
     public func run(_ o: CommandOptions) async -> ExitCode {
+        logDetail("options: command \(o.command), device \(o.device ?? "-"), dest \(o.dest ?? "-"), run \(o.runID ?? "-"), dryRun \(o.dryRun), each \(o.each), trustTransfer \(o.trustTransfer), fullVerify \(o.fullVerify), preferFingerprint \(o.preferFingerprint), autoDelete \(o.autoDeleteDeviceID != nil), timeouts catalog \(Int(o.catalogTimeout))s discovery \(Int(o.discoveryTimeout))s session \(Int(o.sessionTimeout))s, filter \(o.filter)")
         let code: ExitCode
         do {
             code = try await dispatch(o)
@@ -81,6 +82,7 @@ public final class MediaApp {
         }
         switch o.command {
         case "devices": return try await devices(o)
+        case "ptp-info": return try await ptpInfo(o)
         case "list": return try await list(o)
         case "plan": return try await plan(o)
         case "copy": return try await copyOrMove(o, move: false)
@@ -189,6 +191,215 @@ public final class MediaApp {
                 output.result("\(d.deviceKey)  \(d.name)\(kind.isEmpty ? "" : "  (\(kind))")\(d.hasStableID ? "" : "  [unstable identifier: deletion not allowed]")")
             }
         }
+        return .success
+    }
+
+    /// Read-only diagnostics: which PTP operations the device reports, and whether a bulk
+    /// GetObjectPropList answers. Sends no transfer or delete commands.
+    private func ptpInfo(_ o: CommandOptions) async throws -> ExitCode {
+        _ = try await authorize(control: false)
+        output.info("Searching for devices…")
+        let devs = try await provider.discover(timeout: o.discoveryTimeout)
+        let device = try Self.selectDevice(o.device, devs, allowImplicit: true)
+        output.info("Device: \(device.name) [\(device.deviceKey)] opening session…")
+        let session = try await openSessionWaitingForUnlock(deviceKey: device.deviceKey, timeout: o.sessionTimeout)
+        openSessions.append(session)
+        guard let probe = session as? PTPProbing else {
+            throw MediaError.device("Raw PTP access is not available on this platform")
+        }
+        output.info("Waiting for the catalog completion event (no file-level check)…")
+        try await probe.waitForCatalogEvent(timeout: o.catalogTimeout)
+
+        func name(_ code: UInt16?) -> String {
+            guard let code else { return "no response code" }
+            return "\(PTP.hex(code)) \(PTP.responseNames[code] ?? "")".trimmingCharacters(in: .whitespaces)
+        }
+        func ms(_ start: Date) -> String { String(format: "%.0f ms", Date().timeIntervalSince(start) * 1000) }
+
+        var t = Date()
+        let raw = try await probe.sendPTP(code: PTP.opGetDeviceInfo, params: [], timeout: 30)
+        guard raw.response == PTP.responseOK else {
+            throw MediaError.catalog("GetDeviceInfo failed: \(name(raw.response))")
+        }
+        let info = try PTP.parseDeviceInfo(raw.data)
+        output.result("GetDeviceInfo (\(ms(t)))")
+        output.result("  Manufacturer: \(info.manufacturer)")
+        output.result("  Model: \(info.model)")
+        output.result("  Device version: \(info.deviceVersion)")
+        output.result("  PTP standard: \(info.standardVersion), vendor extension: \(String(format: "0x%08X", info.vendorExtensionID)) v\(info.vendorExtensionVersion) \"\(info.vendorExtensionDesc)\"")
+        output.result("  Supported operations (\(info.operations.count)):")
+        for op in info.operations.sorted() {
+            output.result("    \(PTP.hex(op))  \(PTP.operationNames[op] ?? "vendor/unknown")")
+        }
+        let bulk = info.operations.contains(PTP.opGetObjectPropList)
+        output.result("  GetObjectPropList (0x9805) advertised: \(bulk ? "YES" : "no")")
+
+        t = Date()
+        let handles = try await session.deviceObjectHandles()
+        output.result("GetObjectHandles: \(handles.count) objects (\(ms(t)))")
+
+        // Storage IDs: confirms which values iOS uses as the parent of top-level objects.
+        t = Date()
+        let st = try await probe.sendPTP(code: PTP.opGetStorageIDs, params: [], timeout: 30)
+        let storages = (try? PTP.parseHandles(st.data)) ?? []
+        output.result("GetStorageIDs: \(name(st.response)), \(storages.map { String(format: "0x%08X", $0) }.joined(separator: ", ")) (\(ms(t)))")
+        if let first = handles.min() {
+            let r = try await probe.sendPTP(code: PTP.opGetObjectInfo, params: [first], timeout: 30)
+            if r.response == PTP.responseOK, let oi = try? PTP.parseObjectInfo(r.data) {
+                let hx = { (v: UInt32) in String(format: "0x%08X", v) }
+                output.result("  Object \(first) \"\(oi.filename)\": storage \(hx(oi.storageID)), parent \(hx(oi.parent)), folder: \(oi.isFolder ? "yes" : "no"), parent == storage: \(oi.parent == oi.storageID ? "YES" : "no")")
+            }
+        }
+
+        t = Date()
+        let rr = try await probe.sendPTP(code: PTP.opGetObjectHandles, params: [0xFFFF_FFFF, 0, 0xFFFF_FFFF], timeout: 120)
+        let rootList = (try? PTP.parseHandles(rr.data)) ?? []
+        output.result("GetObjectHandles [root level, parent 0xFFFFFFFF]: \(name(rr.response)), \(rootList.count) objects (\(ms(t)))")
+        // Tree shape: what is at the root, and how many children each root object has.
+        func objectInfo(_ h: UInt32) async -> PTPObjectInfo? {
+            guard let r = try? await probe.sendPTP(code: PTP.opGetObjectInfo, params: [h], timeout: 30),
+                  r.response == PTP.responseOK else { return nil }
+            return try? PTP.parseObjectInfo(r.data)
+        }
+        func childHandles(_ parent: UInt32) async -> (UInt16?, [UInt32]) {
+            guard let r = try? await probe.sendPTP(code: PTP.opGetObjectHandles, params: [0xFFFF_FFFF, 0, parent], timeout: 120) else { return (nil, []) }
+            return (r.response, (try? PTP.parseHandles(r.data)) ?? [])
+        }
+        let hx = { (v: UInt32) in String(format: "0x%08X", v) }
+        // Tree from parent-filtered GetObjectHandles: one request per folder instead of one
+        // GetObjectInfo per file. Complete only if root + all children equal the full list.
+        var rootInfos: [UInt32: PTPObjectInfo] = [:]
+        var hiddenParents = Set<UInt32>()
+        for h in rootList {
+            guard let oi = await objectInfo(h) else { output.result("  \(h): GetObjectInfo failed"); continue }
+            rootInfos[h] = oi
+            if !handles.contains(oi.parent) && oi.parent != 0 && oi.parent != .max { hiddenParents.insert(oi.parent) }
+        }
+        t = Date()
+        var tree: [UInt32: UInt32] = [:]          // object -> parent from the child list (0 = root list)
+        for h in rootList { tree[h] = 0 }
+        var covered = Set(rootList)
+        var dup2 = 0
+        var deeper = 0
+        var childCount: [UInt32: Int] = [:]
+        for h in rootList where rootInfos[h]?.isFolder ?? true {
+            let (code, kids) = await childHandles(h)
+            if code != PTP.responseOK { output.result("  children of \(h): \(name(code))") }
+            childCount[h] = kids.count
+            for k in kids {
+                if !covered.insert(k).inserted { dup2 += 1 }
+                tree[k] = h
+            }
+        }
+        let missing = handles.subtracting(covered)
+        let extra = covered.subtracting(handles)
+        let coverTime = ms(t)
+        output.result("Root objects (\(rootInfos.count)):")
+        for (h, oi) in rootInfos.sorted(by: { $0.key < $1.key }) {
+            output.result("  \(h) \"\(oi.filename)\" format \(PTP.hex(oi.format)) parent \(hx(oi.parent)), children \(childCount[h] ?? 0)")
+        }
+        output.result("Coverage: root \(rootList.count) + children of each root object = \(covered.count) of \(handles.count) objects; missing \(missing.count), not in full list \(extra.count), duplicates \(dup2) (\(rootList.count) requests, \(coverTime))\(missing.isEmpty && extra.isEmpty && dup2 == 0 ? " — every object's folder known without per-file queries" : "")")
+        if !missing.isEmpty {
+            for m in missing.sorted().prefix(5) {
+                if let mi = await objectInfo(m) {
+                    output.result("  missing \(m) \"\(mi.filename)\" parent \(hx(mi.parent)) folder: \(mi.isFolder)")
+                    if mi.isFolder { deeper += 1 }
+                }
+            }
+        }
+        for p in hiddenParents.sorted() {
+            t = Date()
+            let r = try await probe.sendPTP(code: PTP.opGetObjectInfo, params: [p], timeout: 30)
+            var line = "Unlisted parent \(hx(p)) of root objects: GetObjectInfo \(name(r.response))"
+            if r.response == PTP.responseOK, let pi = try? PTP.parseObjectInfo(r.data) {
+                line += " \"\(pi.filename)\" format \(PTP.hex(pi.format)) storage \(hx(pi.storageID)) parent \(hx(pi.parent))"
+            }
+            output.result(line + " (\(ms(t)))")
+        }
+
+        // Does ImageCaptureCore expose the same PTP object IDs? Required to tie names to the device list.
+        if let source = session as? CatalogSource {
+            t = Date()
+            var last = -1
+            while true {
+                let got = source.receivedObjectHandles()
+                let set = Set(got)
+                let zero = got.filter { $0 == 0 }.count
+                let same = set == handles && got.count == handles.count
+                if got.count != last || same || Date().timeIntervalSince(t) > 60 {
+                    output.result(String(format: "ImageCaptureCore after %.0fs: %d items, ID 0: %d, in device list: %d, device IDs not received: %d%@",
+                                         Date().timeIntervalSince(t), got.count, zero, set.intersection(handles).count,
+                                         handles.subtracting(set).count, same ? " — identical to the device list" : ""))
+                    last = got.count
+                }
+                if same || Date().timeIntervalSince(t) > 60 { break }
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+            if let files = try? source.currentCatalog(), let f = files.first(where: { $0.ptpObjectHandle != nil }) {
+                output.result("  e.g. \((f.folderPath + [f.name]).joined(separator: "/")) -> PTP ID \(f.ptpObjectHandle!) (listed parent \(tree[f.ptpObjectHandle!].map(String.init) ?? "?"))")
+            }
+        }
+
+        let sampleFolder: UInt32? = rootInfos.keys.sorted().first { h in tree.contains { $0.value == h } }
+        var sampleFile: UInt32?
+        var sampleFormat: UInt16 = 0
+        if let f = sampleFolder {
+            let (_, kids) = await childHandles(f)
+            for k in kids.sorted().prefix(20) {
+                if let ki = await objectInfo(k), !ki.isFolder { sampleFile = k; sampleFormat = ki.format; break }
+            }
+        }
+        output.result("Sample folder: \(sampleFolder.map(String.init) ?? "none"), sample file: \(sampleFile.map(String.init) ?? "none") format \(PTP.hex(sampleFormat))")
+
+        if sampleFile != nil {
+            t = Date()
+            let r = try await probe.sendPTP(code: PTP.opGetObjectPropsSupported, params: [UInt32(sampleFormat)], timeout: 30)
+            let props = ((try? PTP.parseHandles16(r.data)) ?? []).sorted()
+            output.result("GetObjectPropsSupported(\(PTP.hex(sampleFormat))): \(name(r.response)), \(props.map { "\(PTP.hex($0)) \(PTP.propNames[$0] ?? "?")" }.joined(separator: ", ")) (\(ms(t)))")
+        }
+
+        // GetObjectPropList in progressively wider scopes. Read-only; the device can only refuse.
+        var cases: [(String, [UInt32])] = []
+        if let f = sampleFile {
+            cases.append(("one file, all properties", [f, 0, 0xFFFF_FFFF, 0, 0]))
+            cases.append(("one file, file name", [f, 0, PTP.propObjectFileName, 0, 0]))
+        }
+        if let d = sampleFolder {
+            cases.append(("folder \(d) children, file name, depth 1", [d, 0, PTP.propObjectFileName, 0, 1]))
+            cases.append(("folder \(d) children, all properties, depth 1", [d, 0, 0xFFFF_FFFF, 0, 1]))
+        }
+        if let top = rootList.min() {
+            cases.append(("root object \(top), file name, depth 1", [top, 0, PTP.propObjectFileName, 0, 1]))
+            cases.append(("root object \(top), file name, depth 0xFFFFFFFF", [top, 0, PTP.propObjectFileName, 0, 0xFFFF_FFFF]))
+        }
+        cases.append(("all objects, handle 0 + depth 0xFFFFFFFF", [0, 0, PTP.propObjectFileName, 0, 0xFFFF_FFFF]))
+        cases.append(("all objects, handle 0xFFFFFFFF + depth 0", [0xFFFF_FFFF, 0, PTP.propObjectFileName, 0, 0]))
+        for (label, params) in cases {
+            t = Date()
+            do {
+                let r = try await probe.sendPTP(code: PTP.opGetObjectPropList, params: params, timeout: 120)
+                var line = "GetObjectPropList [\(label)]: \(name(r.response)), \(r.data.count) bytes, \(ms(t))"
+                if r.response == PTP.responseOK {
+                    let parsed = PTP.parsePropList(r.data)
+                    let objects = Set(parsed.elements.map(\.handle)).count
+                    line += ", \(parsed.declared) elements for \(objects) objects\(parsed.complete ? "" : " (decode stopped early)")"
+                    output.result(line)
+                    if label.hasPrefix("one file") {
+                        for e in parsed.elements.prefix(40) {
+                            output.result("    \(PTP.hex(e.prop)) \(PTP.propNames[e.prop] ?? "?") [type \(PTP.hex(e.type))] = \(e.value)")
+                        }
+                    } else {
+                        let sample = parsed.elements.prefix(3).map { "\($0.handle)=\($0.value)" }
+                        if !sample.isEmpty { output.result("    e.g. \(sample.joined(separator: ", "))") }
+                    }
+                } else {
+                    output.result(line)
+                }
+            } catch {
+                output.result("GetObjectPropList [\(label)]: error \(error) (\(ms(t)))")
+            }
+        }
+        output.result("Read-only diagnostics: nothing was copied or deleted.")
         return .success
     }
 
@@ -327,8 +538,13 @@ public final class MediaApp {
         defer { withExtendedLifetime(lock) {} }
         let volume = try VolumeGuard.identify(root)
 
-        let (session, files, control) = try await openDevice(selector: o.device, control: move, earlyCopy: move, timeouts: o)
+        // move: the full catalog check runs first; nothing is copied or deleted unless it passes.
+        let (session, files, control) = try await openDevice(selector: o.device, control: move, timeouts: o)
+        if move && !session.catalogCertified {
+            throw MediaError.catalog("iPhone catalog completeness not confirmed (\(session.catalogCertificationNote)). Nothing was copied or deleted. Run it again, or use 'copy' to back up without deleting.")
+        }
         let plan = TransferPlanner.makePlan(device: session.device, files: files, timeZone: timeZone, filter: o.filter)
+        logDetail("plan: \(plan.groups.count) groups, \(plan.files.count) files, \(plan.totalKnownBytes) bytes known, \(plan.unknownSizeCount) unknown size; groups: \(plan.groups.map { "\($0.id)(\($0.recordIDs.count))\($0.deleteBlockedReasons.isEmpty ? "" : " blocked: " + $0.deleteBlockedReasons.joined(separator: "; "))" }.joined(separator: ", "))")
         try checkSpace(plan, root: root, volume: volume)
 
         let runID = ManifestStore.newRunID()
@@ -344,11 +560,7 @@ public final class MediaApp {
         let ctx = RunContext(root: root, store: store, volume: volume, output: output, cancel: cancel)
         let mapping = Dictionary(uniqueKeysWithValues: plan.files.map { ($0.recordID, $0.handle) })
 
-        let pending = (session as? DeferredCatalogCheck)?.checkPending == true
-        if move && o.each && !session.catalogCertified && !pending {
-            output.info("--each: iPhone catalog completeness could not be confirmed; copying everything without deleting.")
-        }
-        if move && o.each && (session.catalogCertified || pending) {
+        if move && o.each {
             return await runEach(o, plan: plan, mapping: mapping, session: session, ctx: ctx, control: control, runID: runID, root: root)
         }
         let engine = TransferEngine(session: session, context: ctx)
@@ -408,8 +620,54 @@ public final class MediaApp {
         var reason: String?
         let started = Date()
 
+        var backlog: [String] = []
+        var stop = false
+        /// Deletes copied groups in order once the catalog check has passed. Returns true to stop.
+        func deleteBacklog() async -> Bool {
+            await finishPendingCheck(session, o)
+            guard session.catalogCertified else {
+                if reason == nil {
+                    reason = "Copy only: " + session.catalogCertificationNote
+                    output.info("Catalog verification failed; keeping originals and continuing copies.")
+                }
+                code = .deletion
+                backlog.removeAll()
+                return false
+            }
+            while !backlog.isEmpty {
+                let id = backlog.removeFirst()
+                let (ds, derr) = await del.run(mapping: mapping, dryRun: false, onlyGroups: [id])
+                delTotal.candidateFiles += ds.candidateFiles
+                delTotal.candidateGroups += ds.candidateGroups
+                delTotal.blocked += ds.blocked
+                delTotal.deletedFiles += ds.deletedFiles
+                delTotal.failedFiles += ds.failedFiles
+                delTotal.unknownFiles += ds.unknownFiles
+                delTotal.groupsDeleted += ds.groupsDeleted
+                delTotal.groupsSkippedAfterApproval += ds.groupsSkippedAfterApproval
+                delTotal.approved = delTotal.approved || ds.approved
+                if let derr {
+                    if derr == .cancelled {
+                        code = .interrupted
+                        reason = derr.description
+                        stop = true
+                        return true
+                    }
+                    // 이 그룹만 차단된 경우(관계 불명확 등)는 원본을 남기고 계속한다.
+                    let onlyBlocked = ds.candidateGroups == 0 && !ds.blocked.isEmpty && ds.stopReason == "No deletion candidates"
+                        || (ds.groupsSkippedAfterApproval > 0 && ds.stopReason == nil)
+                    if onlyBlocked { continue }
+                    code = derr.exitCode
+                    reason = derr.description
+                    stop = true
+                    return true
+                }
+            }
+            return false
+        }
+
         for (i, g) in plan.groups.enumerated() {
-            if cancel.isCancelled { code = .interrupted; reason = "Cancelled by user"; break }
+            if cancel.isCancelled { code = .interrupted; reason = "Cancelled by user"; stop = true; break }
             output.info("[Group \(i + 1)/\(plan.groups.count)] \(g.id)")
             let (cs, fatal) = await engine.copy(recordIDs: g.recordIDs, mapping: mapping, checkpointAtEnd: false)
             copyTotal.committed += cs.committed
@@ -417,45 +675,23 @@ public final class MediaApp {
             copyTotal.failed += cs.failed
             copyTotal.renamedByDevice += cs.renamedByDevice
             copyTotal.bytesCopied += cs.bytesCopied
-            if let fatal { code = fatal.exitCode; reason = fatal.description; break }
+            if let fatal { code = fatal.exitCode; reason = fatal.description; stop = true; break }
             if cs.failed > 0 {
                 code = .transfer
-                reason = "Group \(g.id) failed to copy — stopping further processing (earlier groups are already backed up and deleted)"
+                reason = "Group \(g.id) failed to copy — stopping further processing (earlier fully copied groups may still be deleted)"
                 break
             }
-            if i == 0 { await finishPendingCheck(session, o) }
-            guard session.catalogCertified else {
-                if reason == nil {
-                    reason = "Copy only: " + session.catalogCertificationNote
-                    output.info("Catalog verification failed; keeping originals and continuing copies.")
-                }
-                code = .deletion
-                continue
+            // Keep copying while the background catalog check runs; delete copied groups
+            // as soon as it has passed (never before).
+            backlog.append(g.id)
+            if let check = session as? DeferredCatalogCheck, check.checkPending, !check.checkReady { continue }
+            if await deleteBacklog() { break }
+        }
+        if code != .interrupted, !backlog.isEmpty, !stop {
+            if (session as? DeferredCatalogCheck)?.checkPending == true {
+                output.info("All selected groups copied; waiting for the catalog check before deleting…")
             }
-            let (ds, derr) = await del.run(mapping: mapping, dryRun: false, onlyGroups: [g.id])
-            delTotal.candidateFiles += ds.candidateFiles
-            delTotal.candidateGroups += ds.candidateGroups
-            delTotal.blocked += ds.blocked
-            delTotal.deletedFiles += ds.deletedFiles
-            delTotal.failedFiles += ds.failedFiles
-            delTotal.unknownFiles += ds.unknownFiles
-            delTotal.groupsDeleted += ds.groupsDeleted
-            delTotal.groupsSkippedAfterApproval += ds.groupsSkippedAfterApproval
-            delTotal.approved = delTotal.approved || ds.approved
-            if let derr {
-                if derr == .cancelled {
-                    code = .interrupted
-                    reason = derr.description
-                    break
-                }
-                // 이 그룹만 차단된 경우(관계 불명확 등)는 원본을 남기고 계속한다.
-                let onlyBlocked = ds.candidateGroups == 0 && !ds.blocked.isEmpty && ds.stopReason == "No deletion candidates"
-                    || (ds.groupsSkippedAfterApproval > 0 && ds.stopReason == nil)
-                if onlyBlocked { continue }
-                code = derr.exitCode
-                reason = derr.description
-                break
-            }
+            _ = await deleteBacklog()
         }
         copyTotal.notAttempted = plan.files.count - copyTotal.committed - copyTotal.alreadyCommitted - copyTotal.failed
         // Include late removal events once, after the last group.

@@ -443,28 +443,6 @@ final class WorkflowTests: XCTestCase {
         XCTAssertEqual(m.approvals.count, 1, "승인 기록은 한 번")
     }
 
-    func testDeferredVerificationRunsOnceBeforeAnyDeletion() async throws {
-        for each in [false, true] {
-            for verified in [false, true] {
-                let s = Scenario()
-                s.session.deferredResult = verified
-                var options = s.options("move")
-                options.each = each
-                options.autoDeleteDeviceID = s.device.shortID
-                let code = await s.app.run(options)
-                let events = s.session.events
-                XCTAssertEqual(events.filter { $0 == "verify" }.count, 1)
-                let check = try XCTUnwrap(events.firstIndex(of: "verify"))
-                XCTAssertEqual(events[..<check].filter { $0.hasPrefix("dl:") }.count, each ? 2 : 5)
-                XCTAssertFalse(events[..<check].contains { $0.hasPrefix("del:") })
-                XCTAssertEqual(s.session.downloadCount, 5)
-                XCTAssertEqual(code, verified ? .success : .deletion, s.output.all)
-                XCTAssertEqual(s.session.totalDeleteRequests, verified ? 3 : 0)
-                XCTAssertEqual(s.session.catalogReads, verified ? 1 : 0)
-            }
-        }
-    }
-
     func testWholeGroupRemovalReusesOtherGroupsAndCountsEvents() async {
         for each in [true, false] {
             let s = Scenario()
@@ -544,7 +522,7 @@ final class WorkflowTests: XCTestCase {
         XCTAssertEqual(s2.session.certifyRequested, true)
     }
 
-    func testUncertifiedCatalogCopiesButNeverDeletes() async throws {
+    func testUncertifiedCatalogStopsMoveBeforeAnyCopy() async throws {
         for each in [false, true] {
             let s = Scenario()
             s.session.catalogCertified = false
@@ -554,10 +532,11 @@ final class WorkflowTests: XCTestCase {
             o.each = each
             o.trustTransfer = true
             let code = await s.app.run(o)
-            XCTAssertEqual(code, .deletion, s.output.all)
+            XCTAssertEqual(code, .catalog, s.output.all)
+            XCTAssertEqual(s.session.downloadCount, 0, "검증 실패 시 아무것도 받지 않음")
             XCTAssertEqual(s.session.totalDeleteRequests, 0)
-            XCTAssertTrue(try s.store(s.runIDs[0]).manifest.records.allSatisfy { $0.state == .committed }, "복사는 완료")
             XCTAssertTrue(s.output.all.contains("completeness not confirmed"), s.output.all)
+            XCTAssertTrue(s.output.all.contains("Nothing was copied or deleted"), s.output.all)
         }
     }
 

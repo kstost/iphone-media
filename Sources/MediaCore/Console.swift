@@ -14,11 +14,14 @@ public final class TerminalConfirmer: Confirmer {
 
     public func ask(_ prompt: String) async -> String? {
         FileHandle.standardError.write(Data(prompt.utf8))
-        return await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+        Log.shared.write("PROMPT", prompt)
+        let answer = await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
             Thread.detachNewThread {
                 let line = readLine(strippingNewline: true)
                 cont.resume(returning: line)
             }
         }
+        Log.shared.write("INPUT", answer ?? "(end of input)")
+        return answer
     }
 }

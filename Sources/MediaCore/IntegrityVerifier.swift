@@ -49,7 +49,8 @@ public enum IntegrityVerifier {
 
     /// 4 MiB 단위 스트리밍 SHA-256. O_NOFOLLOW로 열고, 읽기 전후 fstat과 경로 lstat을 비교해
     /// 검증 도중 변경·교체가 감지되면 실패한다.
-    public static func digestFile(at url: URL, expectedBytes: Int64? = nil) throws -> FileDigest {
+    /// fromDisk: 방금 쓴 내용이 메모리 캐시에서 되돌아오지 않도록 캐시를 비우고 저장 장치에서 읽는다.
+    public static func digestFile(at url: URL, expectedBytes: Int64? = nil, fromDisk: Bool = false) throws -> FileDigest {
         if let expectedBytes, expectedBytes <= 0 { throw VerificationError.invalidExpectedSize }
         let path = url.path
         let fd = open(path, O_RDONLY | O_NOFOLLOW)
@@ -62,6 +63,10 @@ public enum IntegrityVerifier {
         var before = stat()
         guard fstat(fd, &before) == 0 else { throw VerificationError.io("fstat \(path)") }
         guard Posix.isRegular(before.st_mode) else { throw VerificationError.notRegularFile(path) }
+
+        if fromDisk && !Posix.dropCachedPages(fd: fd, size: Int64(before.st_size)) {
+            logDetail("could not clear the file cache for \(path); the re-read may come from memory")
+        }
 
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 16)
         defer { buffer.deallocate() }
@@ -94,8 +99,8 @@ public enum IntegrityVerifier {
     }
 
     /// 메인 액터를 막지 않도록 분리된 작업에서 해시를 계산한다.
-    public static func digestOffMain(at url: URL, expectedBytes: Int64? = nil) async throws -> FileDigest {
-        try await offMain { try digestFile(at: url, expectedBytes: expectedBytes) }
+    public static func digestOffMain(at url: URL, expectedBytes: Int64? = nil, fromDisk: Bool = false) async throws -> FileDigest {
+        try await offMain { try digestFile(at: url, expectedBytes: expectedBytes, fromDisk: fromDisk) }
     }
 }
 

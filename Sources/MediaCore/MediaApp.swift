@@ -561,7 +561,8 @@ public final class MediaApp {
         let mapping = Dictionary(uniqueKeysWithValues: plan.files.map { ($0.recordID, $0.handle) })
 
         if move && o.each {
-            return await runEach(o, plan: plan, mapping: mapping, session: session, ctx: ctx, control: control, runID: runID, root: root)
+            let deviceOnly = Set(files.filter(\.isDeviceOnly).map(\.handle))
+            return await runEach(o, plan: plan, mapping: mapping, deviceOnly: deviceOnly, session: session, ctx: ctx, control: control, runID: runID, root: root)
         }
         let engine = TransferEngine(session: session, context: ctx)
         let (copySummary, fatal) = await engine.copy(recordIDs: plan.files.map(\.recordID), mapping: mapping)
@@ -602,7 +603,10 @@ public final class MediaApp {
 
     /// --each: 그룹마다 복사→백업 재해시→원본 확인→구성 확인→삭제를 끝내고 다음 그룹으로 간다.
     /// 어떤 그룹이든 복사 실패·검증 불일치·삭제 이상이 생기면 그 자리에서 전체를 멈춘다.
-    private func runEach(_ o: CommandOptions, plan: TransferPlan, mapping: [String: String], session: CameraSession,
+    /// 예외: ImageCaptureCore가 전달하지 않은 파일(deviceOnly)은 그 파일과 이름이 관련된 그룹이 이미
+    /// 삭제 금지이므로, 복사에 실패해도 나머지 그룹은 계속하고 마지막에 실패로 보고한다.
+    private func runEach(_ o: CommandOptions, plan: TransferPlan, mapping: [String: String],
+                         deviceOnly: Set<String>, session: CameraSession,
                          ctx: RunContext, control: AuthorizationState, runID: String, root: URL) async -> ExitCode {
         let engine = TransferEngine(session: session, context: ctx)
         let del = DeleteEngine(session: session, context: ctx, confirmer: confirmer,
@@ -621,6 +625,7 @@ public final class MediaApp {
         let started = Date()
 
         var backlog: [String] = []
+        var directFailures: [String] = []
         var stop = false
         /// Deletes copied groups in order once the catalog check has passed. Returns true to stop.
         func deleteBacklog() async -> Bool {
@@ -676,6 +681,12 @@ public final class MediaApp {
             copyTotal.renamedByDevice += cs.renamedByDevice
             copyTotal.bytesCopied += cs.bytesCopied
             if let fatal { code = fatal.exitCode; reason = fatal.description; stop = true; break }
+            if cs.failed > 0, g.recordIDs.allSatisfy({ mapping[$0].map(deviceOnly.contains) == true }) {
+                directFailures.append(g.id)
+                output.info("  Not backed up; it and files related by name stay on the iPhone. Continuing.")
+                logDetail("direct copy failed for \(g.id); deletion stops if its related photo or video is unknown")
+                continue
+            }
             if cs.failed > 0 {
                 code = .transfer
                 reason = "Group \(g.id) failed to copy — stopping further processing (earlier fully copied groups may still be deleted)"
@@ -692,6 +703,10 @@ public final class MediaApp {
                 output.info("All selected groups copied; waiting for the catalog check before deleting…")
             }
             _ = await deleteBacklog()
+        }
+        if !directFailures.isEmpty, code == .success {
+            code = .transfer
+            reason = "Not backed up (left on the iPhone): \(directFailures.joined(separator: ", "))"
         }
         copyTotal.notAttempted = plan.files.count - copyTotal.committed - copyTotal.alreadyCommitted - copyTotal.failed
         // Include late removal events once, after the last group.
@@ -738,7 +753,7 @@ public final class MediaApp {
             report.checked += 1
             let url = try Posix.resolveInside(root: root, relative: rel)
             do {
-                let d = try IntegrityVerifier.digestFile(at: url, expectedBytes: digest.bytes)
+                let d = try IntegrityVerifier.digestFile(at: url, expectedBytes: digest.bytes, fromDisk: true)
                 if d == digest { report.ok += 1 } else { report.mismatched.append(rel) }
             } catch {
                 if Posix.lstatInfo(url.path) == nil { report.missing.append(rel) } else { report.mismatched.append("\(rel): \(error)") }

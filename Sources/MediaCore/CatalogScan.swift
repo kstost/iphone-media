@@ -23,6 +23,9 @@ protocol CatalogSource: AnyObject {
     /// Lets later steps (composition check, deletion audit) use IDs even when
     /// ImageCaptureCore reports ptpObjectHandle 0 for every item.
     func assignObjectIDs(_ ids: [String: UInt32])
+    /// Files the iPhone lists but ImageCaptureCore does not deliver. currentCatalog() must
+    /// include them from then on (see CatalogScan.merge); an empty list clears them.
+    func assignDeviceOnly(_ files: [CatalogReconciler.DeviceFile])
 }
 
 enum CatalogScan {
@@ -34,6 +37,11 @@ enum CatalogScan {
         case pending(Int), certified(Int), uncertified(String)
     }
 
+    /// How long the received catalog must stay unchanged before undelivered companion files
+    /// are taken from the iPhone's own list. Being early is safe: such files are never deleted,
+    /// and a later delivery blocks the affected group.
+    static let defaultSettle: TimeInterval = 15
+
     // Only a fully reconciled scan can authorize deletion. ImageCaptureCore keeps delivering
     // items after its completion event, so additions during the scan are allowed; the
     // reconciliation uses the final received catalog, the device handle list must be identical
@@ -41,17 +49,17 @@ enum CatalogScan {
     // final handle query. A plan made earlier is protected by the per-group composition check
     // right before each deletion.
     @MainActor
-    static func check(_ source: CatalogSource, mode: Mode, deadline: Date,
+    static func check(_ source: CatalogSource, mode: Mode, deadline: Date, settle: TimeInterval = defaultSettle,
                       progress: ((String) -> Void)? = nil) async -> Result {
         let started = Date()
         logDetail("catalog check start: mode \(mode), received items \(source.receivedItemCount()), deadline in \(Int(deadline.timeIntervalSinceNow))s")
-        let result = await checkInner(source, mode: mode, deadline: deadline, progress: progress)
+        let result = await checkInner(source, mode: mode, deadline: deadline, settle: settle, progress: progress)
         logDetail(String(format: "catalog check result after %.1fs: %@", Date().timeIntervalSince(started), "\(result)"))
         return result
     }
 
     @MainActor
-    private static func checkInner(_ source: CatalogSource, mode: Mode, deadline: Date,
+    private static func checkInner(_ source: CatalogSource, mode: Mode, deadline: Date, settle: TimeInterval,
                                    progress: ((String) -> Void)? = nil) async -> Result {
         @MainActor func validate() throws {
             try Task.checkCancellation()
@@ -61,18 +69,24 @@ enum CatalogScan {
 
         do {
             try validate()
+            source.assignDeviceOnly([])
             let device = try await source.deviceObjectHandles()
             try validate()
             if mode == .copyOnly {
                 var observed: Int?
                 var count = 0
                 var lastReport = Date.distantPast
+                var lastChange = Date()
+                var delivered = true
                 while true {
                     if observed != source.catalogVersion {
                         observed = source.catalogVersion
                         count = source.receivedItemCount()
+                        lastChange = Date()
                     }
                     if count >= device.count { break }
+                    // Delivery stopped short: the full scan below finds which files are absent.
+                    if Date().timeIntervalSince(lastChange) >= settle { delivered = false; break }
                     if Date().timeIntervalSince(lastReport) >= 5 {
                         progress?("  Receiving catalog: \(count) of \(device.count) reported by the iPhone received")
                         lastReport = Date()
@@ -80,7 +94,8 @@ enum CatalogScan {
                     try await Task.sleep(nanoseconds: 500_000_000)
                     try validate()
                 }
-                return .uncertified("File-level reconciliation skipped (command does not delete)")
+                if delivered { return .uncertified("File-level reconciliation skipped (command does not delete)") }
+                progress?("  \(count) of \(device.count) items received and no more arriving; reading the iPhone's own file list to find the rest")
             }
 
             if mode == .allowEarlyCopy {
@@ -118,10 +133,8 @@ enum CatalogScan {
             guard Set(files.map(\.path)).count == files.count else {
                 return .uncertified("Ambiguous duplicate PTP file paths")
             }
-            // Every device file must be received, except .DAT files ImageCaptureCore does not
-            // expose (user decision; seen: DCIM/202611_a/STYEA1697.DAT while four other .DAT
-            // files were exposed). Exposed .DAT files are matched like any other file.
-            let required = files.filter { !ignoredInMatch($0.path) }
+            // Every device file must be received or, for small companion files such as .AAE and
+            // .DAT, copied directly over PTP. No file type is skipped.
             func path(_ f: SourceFile) -> String { CatalogReconciler.norm((f.folderPath + [f.name]).joined(separator: "/")) }
             func neighbours(_ h: UInt32) -> String {
                 (max(h, 3) - 3 ... min(h, UInt32.max - 3) + 3).filter { $0 != h }.compactMap { n in
@@ -132,6 +145,13 @@ enum CatalogScan {
             // ImageCaptureCore can still be delivering items (seen: 9,993 of 18,681 files after the
             // 4-minute scan). Wait until every required file has arrived, bounded only by the
             // catalog deadline; the match below decides, not the wait.
+            // Companion files (e.g. edit .AAE) may never be delivered. Once delivery has settled and
+            // only such files are absent, they are taken from the iPhone's list instead.
+            var lastReceived = -1
+            var lastVersion: Int?
+            var lastChange = Date()
+            var reportedMissing: Set<String>?
+            var deviceOnly: [CatalogReconciler.DeviceFile] = []
             var waitReport = Date.distantPast
             var waitStarted: Date?
             var snapshot: [SourceFile]
@@ -141,14 +161,23 @@ enum CatalogScan {
                 snapshot = try source.currentCatalog()
                 _ = try indexByPath(snapshot) // duplicates or invalid entries fail now, not at the deadline
                 let got = Set(snapshot.map(path))
-                let missing = required.filter { !got.contains($0.path) }
+                let missing = files.filter { !got.contains($0.path) }
                 // Enough files received but some still absent: a mismatch, not late delivery.
-                // (.DAT files do not count here, so exposed .DAT files cannot cut a real wait short.)
-                let receivedRequiredKind = snapshot.filter { !ignoredInMatch(path($0)) }.count
-                if missing.isEmpty || receivedRequiredKind >= required.count { break }
+                if missing.isEmpty || snapshot.count >= files.count { break }
                 if waitStarted == nil { waitStarted = Date() }
-                if Date().timeIntervalSince(waitReport) >= 5 {
-                    progress?("  Waiting for ImageCaptureCore to deliver the rest of the catalog: \(required.count - missing.count) of \(required.count) files")
+                if snapshot.count != lastReceived || snapshotVersion != lastVersion {
+                    lastReceived = snapshot.count
+                    lastVersion = snapshotVersion
+                    lastChange = Date()
+                }
+                if missing.allSatisfy(canCopyDirectly), Date().timeIntervalSince(lastChange) >= settle {
+                    deviceOnly = missing
+                    break
+                }
+                let missingPaths = Set(missing.map(\.path))
+                if Date().timeIntervalSince(waitReport) >= (missingPaths == reportedMissing ? 30 : 5) {
+                    reportedMissing = missingPaths
+                    progress?("  Waiting for ImageCaptureCore to deliver the rest of the catalog: \(files.count - missing.count) of \(files.count) files")
                     if missing.count <= 20 {
                         for f in missing.sorted(by: { $0.path < $1.path }) {
                             progress?("    not yet received: \(f.path) (\(f.size.map { Format.bytes($0) } ?? "size unknown"), PTP object \(f.handle))")
@@ -160,7 +189,7 @@ enum CatalogScan {
                 try await Task.sleep(nanoseconds: 1_000_000_000)
                 try validate()
             }
-            if let waitStarted {
+            if let waitStarted, deviceOnly.isEmpty {
                 progress?(String(format: "  All required files delivered after waiting %.0fs", Date().timeIntervalSince(waitStarted)))
             }
 
@@ -168,12 +197,10 @@ enum CatalogScan {
             // item (seen on iOS 27); if it does report one, it must equal the device's.
             let received = try indexByPath(snapshot)
             var resolved: [String: UInt32] = [:]
-            var notExposed: [CatalogReconciler.DeviceFile] = []
+            let deviceOnlyPaths = Set(deviceOnly.map(\.path))
             for file in files {
-                guard let item = received[file.path] else {
-                    if ignoredInMatch(file.path) { notExposed.append(file); continue }
-                    throw Failure("Missing path: \(file.path)")
-                }
+                if deviceOnlyPaths.contains(file.path) { continue }
+                guard let item = received[file.path] else { throw Failure("Missing path: \(file.path)") }
                 if let id = item.ptpObjectHandle, id != file.handle {
                     throw Failure("Wrong object ID: \(file.path)")
                 }
@@ -182,13 +209,9 @@ enum CatalogScan {
                 }
                 resolved[item.handle] = file.handle
             }
-            logDetail("match: \(resolved.count) files matched by path/size, \(notExposed.count) not exposed, received \(received.count)")
+            logDetail("match: \(resolved.count) files matched by path/size, \(deviceOnly.count) not delivered, received \(received.count)")
             guard resolved.count == received.count else {
                 throw Failure("Received catalog has \(received.count - resolved.count) files the iPhone does not report (device \(files.count), received \(received.count))")
-            }
-            for f in notExposed.sorted(by: { $0.path < $1.path }) {
-                progress?("  Not matched (not exposed by ImageCaptureCore; never deleted by this tool): \(f.path) (\(f.size.map { Format.bytes($0) } ?? "size unknown"), PTP object \(f.handle))")
-                progress?("      neighbours: " + neighbours(f.handle))
             }
             try validate()
             let latest = try await source.deviceObjectHandles()
@@ -198,7 +221,12 @@ enum CatalogScan {
                 return .uncertified("Received catalog changed during the final check")
             }
             source.assignObjectIDs(resolved)
-            return .certified(resolved.count)
+            source.assignDeviceOnly(deviceOnly)
+            for f in deviceOnly.sorted(by: { $0.path < $1.path }) {
+                progress?("  Not delivered by ImageCaptureCore; will be copied directly over PTP, and it and files related by name stay on the iPhone: \(f.path) (\(f.size.map { Format.bytes($0) } ?? "size unknown"), PTP object \(f.handle))")
+            }
+            if mode == .copyOnly { return .uncertified("Command does not delete") }
+            return .certified(resolved.count + deviceOnly.count)
         } catch {
             return .uncertified(String(describing: error))
         }
@@ -246,11 +274,40 @@ enum CatalogScan {
         return result
     }
 
-    /// File types left out of the completeness match (see `check`). Lower-case extensions.
-    static let unmatchedExtensions: Set<String> = ["dat"]
+    /// Photos and videos themselves. ImageCaptureCore is expected to deliver these, so a missing
+    /// one always means an incomplete catalog.
+    static let mediaExtensions: Set<String> = [
+        "jpg", "jpeg", "heic", "heif", "hif", "avif", "png", "gif", "webp", "bmp", "tif", "tiff", "jxl", "jp2", "psd",
+        "dng", "raw", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef", "srw", "3fr", "iiq",
+        "mov", "mp4", "m4v", "avi", "3gp", "3g2", "mpg", "mpeg", "mts", "m2ts", "mkv", "m4a", "wav", "aac", "mp3",
+    ]
+    /// GetObject returns the whole file in memory, so only small files are read that way.
+    static let maxDirectCopyBytes: Int64 = 16 * 1024 * 1024
 
-    static func ignoredInMatch(_ path: String) -> Bool {
-        unmatchedExtensions.contains((path as NSString).pathExtension.lowercased())
+    static func canCopyDirectly(_ file: CatalogReconciler.DeviceFile) -> Bool {
+        guard let size = file.size, size > 0, size <= maxDirectCopyBytes else { return false }
+        return !mediaExtensions.contains((file.path as NSString).pathExtension.lowercased())
+    }
+
+    static func deviceOnlyFile(_ file: CatalogReconciler.DeviceFile, generation: String) -> SourceFile {
+        let parts = file.path.split(separator: "/").map(String.init)
+        return SourceFile(handle: "\(generation)#ptp\(file.handle)", name: parts.last ?? "",
+                          folderPath: Array(parts.dropLast()), size: file.size,
+                          ptpObjectHandle: file.handle, isDeviceOnly: true)
+    }
+
+    /// Received files plus the device-only ones. If ImageCaptureCore delivers one of those after
+    /// all, its item is used, with the object ID already known from the iPhone.
+    static func merge(received: [SourceFile], deviceOnly: [SourceFile]) -> [SourceFile] {
+        guard !deviceOnly.isEmpty else { return received }
+        func path(_ f: SourceFile) -> String { CatalogReconciler.norm((f.folderPath + [f.name]).joined(separator: "/")) }
+        var pending = Dictionary(deviceOnly.map { (path($0), $0) }, uniquingKeysWith: { a, _ in a })
+        var result = received
+        for i in result.indices {
+            guard let known = pending.removeValue(forKey: path(result[i])) else { continue }
+            if result[i].ptpObjectHandle == nil { result[i].ptpObjectHandle = known.ptpObjectHandle }
+        }
+        return result + pending.values.sorted { $0.handle < $1.handle }
     }
 
     static func checkedHandles(_ raw: [UInt32]) throws -> Set<UInt32> {

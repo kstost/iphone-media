@@ -218,6 +218,8 @@ func deviceDidBecomeReady(withCompleteContentCatalog device: ICCameraDevice) {
 
 CLI에서는 `RunLoop.main.run()` 또는 메인 큐를 살리는 실행 구조를 사용한다. 메인 큐에서 `DispatchSemaphore.wait()`나 긴 파일 해시 연산을 수행하면 delegate 콜백이 막힐 수 있다. ImageCaptureCore 객체는 하나의 소유 실행 문맥에서 다루고, 검증 워커에는 URL 및 숫자 등 값 타입만 전달한다. Swift concurrency continuation을 사용할 경우 완료, 취소, 타임아웃의 중복 resume을 방지한다.
 
+파일 목록의 기준은 iPhone의 PTP 목록이다. ImageCaptureCore의 전달이 15초간 멈췄고 빠진 것이 사진·영상이 아닌 작은 보조 파일(예: AAE, DAT)뿐이면, PTP `GetObject`(읽기 전용)로 직접 복사하고 그 파일과 이름이 관련된 원본은 삭제하지 않는다. 이런 파일은 선택 조건과 무관하게 가장 먼저 백업하며, 관련 원본을 알 수 없는 파일이 같은 run에 백업되어 있지 않으면 아무것도 삭제하지 않는다. 사진·영상이 빠졌으면 완전하지 않은 카탈로그로 보고 삭제를 금지한다.
+
 ### 6.2 카탈로그 데이터와 파일 식별
 
 각 파일에 아래 정보를 기록한다. SDK에서 실제 제공되는 속성과 nullability는 로컬 헤더에서 확인한다.

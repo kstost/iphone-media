@@ -255,6 +255,8 @@ public final class TransferEngine {
             guard existing == digest else {
                 throw AttemptFailure(message: "Destination already has a different file with the same name: \(finalRel)", retryable: false)
             }
+            // The earlier copy may have been interrupted before it was synced.
+            try Posix.sync(finalURL, full: true)
             try? FileManager.default.removeItem(at: staged)
             ctx.output.info("  Already exists with identical content")
         }
@@ -263,7 +265,7 @@ public final class TransferEngine {
 
         // V2: 최종 파일 재읽기
         let again: FileDigest
-        do { again = try await IntegrityVerifier.digestOffMain(at: finalURL, expectedBytes: digest.bytes) } catch {
+        do { again = try await IntegrityVerifier.digestOffMain(at: finalURL, expectedBytes: digest.bytes, fromDisk: true) } catch {
             throw AttemptFailure(message: "Final file re-verification failed: \(error)", retryable: false)
         }
         guard again == digest else {

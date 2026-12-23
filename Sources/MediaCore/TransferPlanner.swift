@@ -180,10 +180,14 @@ public enum TransferPlanner {
         String(SHA256Hasher.hex(of: deviceKey + "\n" + relativePath).prefix(20))
     }
 
+    /// ImageCaptureCore가 전달하지 않은 파일은 선택 조건과 무관하게 맨 앞에 넣는다. 원본을 지울 때 iOS가
+    /// 함께 지울 수 있으므로, 어떤 삭제보다 먼저 백업되어 있어야 한다.
     /// media/<device-key>/<YYYY>/<MM>/<group-id>/<파일명>
     public static func makePlan(device: DeviceInfo, files: [SourceFile], timeZone: TimeZone,
                                 filter: GroupFilter = GroupFilter()) -> TransferPlan {
-        let groups = filter.apply(MediaCatalog.group(files))
+        let all = MediaCatalog.group(files)
+        let direct = all.filter { $0.members.contains(where: \.isDeviceOnly) }
+        let groups = direct + filter.apply(all.filter { !$0.members.contains(where: \.isDeviceOnly) })
         var planned: [PlannedFile] = []
         var plannedGroups: [PlannedGroup] = []
         for g in groups {

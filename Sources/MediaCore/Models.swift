@@ -115,13 +115,16 @@ public struct SourceFile: Codable, Equatable, Sendable {
     public var sidecarHandles: [String]
     /// mediaFiles 목록이 아닌 sidecarFiles로만 발견된 항목.
     public var isSidecarOnly: Bool
+    /// The iPhone lists this file over PTP but ImageCaptureCore does not deliver it.
+    /// Copied with PTP GetObject; its group is never deleted.
+    public var isDeviceOnly: Bool
 
     public init(handle: String, name: String, folderPath: [String] = [], size: Int64?,
                 creationDate: Date? = nil, modificationDate: Date? = nil, uti: String? = nil,
                 ptpObjectHandle: UInt32? = nil, fingerprint: String? = nil,
                 groupUUID: String? = nil, relatedUUID: String? = nil,
                 pairedRawHandle: String? = nil, sidecarHandles: [String] = [],
-                isSidecarOnly: Bool = false) {
+                isSidecarOnly: Bool = false, isDeviceOnly: Bool = false) {
         self.handle = handle
         self.name = name
         self.folderPath = folderPath
@@ -136,6 +139,7 @@ public struct SourceFile: Codable, Equatable, Sendable {
         self.pairedRawHandle = pairedRawHandle
         self.sidecarHandles = sidecarHandles
         self.isSidecarOnly = isSidecarOnly
+        self.isDeviceOnly = isDeviceOnly
     }
 
     /// 보조 식별 키. 파일명·크기·날짜는 반복될 수 있으므로 단독으로 동일성을 증명하지 않는다.

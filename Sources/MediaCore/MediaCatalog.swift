@@ -11,14 +11,22 @@ public struct MediaGroup: Codable, Equatable, Sendable {
 
 public enum MediaCatalog {
     /// 파일명 stem 정규화. 편집본(IMG_E0001)과 원본 보조(IMG_O0001)는 IMG_0001로 본다.
+    /// 임의 접두어도 같은 규칙을 따른다(SASY2694.MOV의 보조 파일은 SASYO2694.AAE, STYE1697은 STYEA1697.DAT).
+    /// 끼어든 글자는 종류를 가리지 않는다. 잘못 묶어도 삭제가 막힐 뿐이다.
     /// 이는 '보조 힌트'로만 사용하며 그룹 병합에는 쓰지 않는다.
     public static func normalizedStem(_ name: String) -> String {
         var stem = name
         if let dot = stem.lastIndex(of: "."), dot != stem.startIndex { stem = String(stem[..<dot]) }
         stem = stem.uppercased()
-        if stem.hasPrefix("IMG_E") || stem.hasPrefix("IMG_O") {
+        if stem.hasPrefix("IMG_"), let mark = stem.dropFirst(4).first, mark >= "A" && mark <= "Z" {
             let rest = stem.dropFirst(5)
             if !rest.isEmpty && rest.allSatisfy(\.isNumber) { stem = "IMG_" + rest }
+        } else {
+            let c = Array(stem)
+            if c.count == 9, c[0..<5].allSatisfy({ $0 >= "A" && $0 <= "Z" }),
+               c[5...].allSatisfy({ $0 >= "0" && $0 <= "9" }) {
+                stem = String(c[0..<4] + c[5...])
+            }
         }
         return stem
     }
@@ -78,6 +86,7 @@ public enum MediaCatalog {
             }
             for m in members {
                 if m.size == nil { reasons.append("\(m.name): size not reported by device") }
+                if m.isDeviceOnly { reasons.append("\(m.name): not delivered by ImageCaptureCore (backed up over PTP only)") }
                 if m.name.isEmpty { reasons.append("Contains an item with no name") }
             }
             let date = members.compactMap(\.creationDate).min()

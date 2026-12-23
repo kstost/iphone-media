@@ -14,15 +14,15 @@ The release file `iphone-media-<version>-macos.zip` contains a Developer ID–si
 
 ```bash
 cd ~/Downloads
-shasum -a 256 -c iphone-media-0.2.0-macos.zip.sha256
+shasum -a 256 -c iphone-media-0.3.0-macos.zip.sha256
 ```
 
-`iphone-media-0.2.0-macos.zip: OK` means the file has not been altered.
+`iphone-media-0.3.0-macos.zip: OK` means the file has not been altered.
 
 **2. Unzip**
 
 ```bash
-unzip iphone-media-0.2.0-macos.zip
+unzip iphone-media-0.3.0-macos.zip
 ```
 
 **3a. Install for your user only** (no administrator password, recommended)
@@ -47,7 +47,7 @@ sudo mv iphone-media /usr/local/bin/
 
 ```bash
 which iphone-media
-iphone-media --version      # e.g. iphone-media 0.2.0 (build 4)
+iphone-media --version      # e.g. iphone-media 0.3.0 (build 5)
 iphone-media --help         # full usage
 ```
 
@@ -94,7 +94,7 @@ iphone-media resume --dest ~/Pictures/iphone-backup --run <RUN_ID>             #
 | `devices` | Lists connected iPhones/cameras with their device key. The last 4 characters of the key are the value for `--auto-delete`. |
 | `list` | Shows the files exposed over USB, grouped by related files. Groups that cannot be deleted safely are marked `[deletion blocked: reason]`. Read-only. |
 | `plan` | Shows file count, size, free space, file system, existing paths and blocked groups. Writes nothing. |
-| `copy` | Copies only. Each file is downloaded to staging, size- and SHA-256-checked, synced, moved into place without overwriting, then re-hashed (V2). |
+| `copy` | Copies only. Each file is downloaded to staging, size- and SHA-256-checked, synced, moved into place without overwriting, then re-hashed from the disk rather than the memory cache (V2). |
 | `move` | Copies, then deletes verified groups from the iPhone. By default nothing is deleted if any copy fails, and a typed confirmation is required. |
 | `delete` | Deletes from the iPhone only the items backed up by an earlier run (`--run`). Items that cannot be matched to the current iPhone catalog are never deleted. |
 | `verify` | Re-hashes backed-up files against the run record. No iPhone needed. Exit code 5 on mismatch or missing file. |
@@ -123,7 +123,7 @@ Selection always works on whole groups of related files. Options can be combined
 |---|---|
 | `--dry-run` | Show candidates and blocked groups only (`move --dry-run` also downloads nothing). |
 | `--auto-delete <4 chars>` | Delete without the typed confirmation. The value must match the last 4 characters of the connected device's key, otherwise nothing is deleted. Without it, you must type `DELETE <file count> <4 chars>`. |
-| `--each` | (`move` only, requires `--auto-delete`) Copy → verify → delete each group immediately, freeing iPhone space as it goes. Stops everything at the first failure or mismatch. |
+| `--each` | (`move` only, requires `--auto-delete`) Copy → verify → delete each group immediately, freeing iPhone space as it goes. Stops everything at the first failure or mismatch, except that a file ImageCaptureCore did not deliver (already excluded from deletion) is reported at the end if it cannot be copied. |
 | `--full-verify` | **Default.** Read the original over USB and compare SHA-256 against the backup. |
 | `--prefer-fingerprint` | Accept matching Apple fingerprints. A missing or different fingerprint triggers a full SHA-256 comparison. |
 | `--trust-transfer` | Skip the source re-read. Transfer checks and a local re-hash cannot detect a different original with the same name and size. |
@@ -144,10 +144,10 @@ Choose at most one verification option. Full verification can take longer on lar
 
 | Area | Behavior |
 |---|---|
-| Catalog completeness | `move` runs the full check first and copies and deletes only after it passes; if it fails, `move` stops without copying anything (use `copy` to back up without deleting). The check reads every PTP object (and any missing parent folders) once, and requires each file the iPhone reports to appear in the received catalog with the same folder path, name and size, with the same total count and no duplicate paths; then it queries the full handle list again. ImageCaptureCore may report object ID 0 for every item (seen with iOS 27); in that case the device IDs are taken from this path match and used by the later deletion checks. Items ImageCaptureCore delivers late during the check are included, because the match uses the final received catalog; a change to the device handle list, a change to the received catalog during the final check, a missing path or a mismatch fails the check. Files of types ImageCaptureCore never exposes (currently `.DAT`, e.g. a 23 KB `STYEA1697.DAT` seen in `DCIM`) are left out of the match, listed in the output on every run, and never deleted by this tool; the per-group removal check after each deletion still stops the run if any other object disappears. On a library of about 18,700 objects the check takes about 4 minutes (the iPhone answers about 75–80 object queries per second and does not support bulk listing). |
+| Catalog completeness | `move` runs the full check first and copies and deletes only after it passes; if it fails, `move` stops without copying anything (use `copy` to back up without deleting). The check reads every PTP object (and any missing parent folders) once, and requires each file the iPhone reports to appear in the received catalog with the same folder path, name and size, with the same total count and no duplicate paths; then it queries the full handle list again. ImageCaptureCore may report object ID 0 for every item (seen with iOS 27); in that case the device IDs are taken from this path match and used by the later deletion checks. Items ImageCaptureCore delivers late during the check are included, because the match uses the final received catalog; a change to the device handle list, a change to the received catalog during the final check, a missing path or a mismatch fails the check. If delivery has stopped for 15 seconds and only small non-media companion files (up to 16 MB, e.g. an edit `.AAE` or a `.DAT`) are missing, they are taken from the iPhone's own list: they are copied directly with a read-only PTP `GetObject`, and they and any file related to them by name are never deleted. A missing photo or video still fails the check. These files are always copied first, whatever selection options are used. If the photo or video one of them belongs to cannot be found by name, nothing is deleted unless that file is backed up in the same run. On a library of about 18,700 objects the check takes about 4 minutes (the iPhone answers about 75–80 object queries per second and does not support bulk listing). |
 | Grouping | Files are grouped only by API relationships (sidecars, paired RAW, group/related UUID). Files related only by file name are **copied but never deleted**. |
 | Download | Per-file staging, `deleteAfterSuccessfulDownload: false`, returned file name validated, 120 s no-progress timeout, up to 2 retries, failed attempts quarantined (not deleted). |
-| Commit | `F_FULLFSYNC` → `renamex_np(RENAME_EXCL)` (no overwrite) → directory sync → re-hash of the final file (V2). |
+| Commit | `F_FULLFSYNC` → `renamex_np(RENAME_EXCL)` (no overwrite) → directory sync → re-hash of the final file (V2). This re-hash, the one before each deletion and `verify` clear the macOS file cache first, so the data is read from the drive (a cache inside the drive itself cannot be controlled). |
 | Records | Every state change is appended to a JSONL log with fsync; snapshots are replaced atomically; the log is replayed on open. |
 | Destination volume | For `/Volumes/<name>` paths the volume must really be mounted; volume UUID and `st_dev` are re-checked before every write and delete. |
 | Group composition | Before each deletion, the group's current members and handles must match the plan. If the only observed changes are the exact removals for a successfully deleted group, the tool removes that group from its index. Other changes or missing removal events trigger a fresh catalog check before the next deletion. |

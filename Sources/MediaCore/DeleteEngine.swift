@@ -110,6 +110,22 @@ public final class DeleteEngine {
     private var currentGroups: [String: PlannedGroup] = [:]
     private var currentHandles: [String: String] = [:]
     private var objectIDs: [String: UInt32] = [:]
+    /// ImageCaptureCore가 전달하지 않았고 이름으로도 관련 원본을 찾을 수 없는 파일(recordID, 이름, 크기).
+    private var unrelatedDeviceOnly: [(id: String, name: String, bytes: Int64?)] = []
+
+    /// 어느 원본에 딸린 파일인지 모르면 어떤 삭제로 함께 사라질지 알 수 없다.
+    /// 그런 파일이 이 run에 백업되어 있지 않으면 아무것도 지우지 않는다.
+    func unrelatedFilesGate() -> String? {
+        do { try refreshCurrentGroups() } catch { return "Failed to refresh catalog: \(error)" }
+        let missing = unrelatedDeviceOnly.filter { f in
+            guard let r = ctx.store.record(f.id), r.state == .committed, let d = r.digest, d.bytes == f.bytes,
+                  let rel = r.relativePath, let url = try? Posix.resolveInside(root: ctx.root, relative: rel),
+                  let st = Posix.lstatInfo(url.path), Posix.isRegular(st.st_mode) else { return true }
+            return Int64(st.st_size) != d.bytes
+        }
+        guard !missing.isEmpty else { return nil }
+        return "Not backed up in this run, and the photo or video they belong to is unknown: \(missing.map(\.name).joined(separator: ", ")) — deleting other items could remove them"
+    }
 
     // Keep only counters across the await. Holding a copy of removedHandles
     // would force a copy of the entire set on every removal.
@@ -144,6 +160,13 @@ public final class DeleteEngine {
         for file in plan.files { currentHandles[file.recordID] = file.handle }
         currentGroups = [:]
         for group in plan.groups { currentGroups[group.id] = group }
+        func stemKey(_ f: SourceFile) -> String {
+            f.folderPath.joined(separator: "/") + "/" + MediaCatalog.normalizedStem(f.name)
+        }
+        let deliveredStems = Set(files.filter { !$0.isDeviceOnly }.map(stemKey))
+        let unrelated = Set(files.filter { $0.isDeviceOnly && !deliveredStems.contains(stemKey($0)) }.map(\.handle))
+        unrelatedDeviceOnly = plan.files.filter { unrelated.contains($0.handle) }
+            .map { (id: $0.recordID, name: $0.sourceName, bytes: $0.expectedBytes) }
         currentGroupsVersion = session.catalogVersion
     }
 
@@ -248,6 +271,11 @@ public final class DeleteEngine {
         if candidates.isEmpty {
             summary.stopReason = "No deletion candidates"
             return (summary, summary.blocked.isEmpty ? nil : .deletion("No groups can be deleted"))
+        }
+        if let reason = unrelatedFilesGate() {
+            summary.stopReason = reason
+            ctx.output.info("Deletion gate not met: \(reason)")
+            return (summary, .deletion(reason))
         }
         if approvedOnce { return await deleteCandidates(candidates, mapping: mapping, summary: summary) }
         if cancelled { return (summary, .cancelled) }
@@ -356,7 +384,7 @@ public final class DeleteEngine {
                 }
                 do {
                     let backup = try BackupIdentity(root: ctx.root, relativePath: path, digest: digest)
-                    let d = try await IntegrityVerifier.digestOffMain(at: backup.url, expectedBytes: digest.bytes)
+                    let d = try await IntegrityVerifier.digestOffMain(at: backup.url, expectedBytes: digest.bytes, fromDisk: true)
                     logDetail("backup re-hash: \(backup.url.path): \(d.bytes) bytes, sha256 \(d.sha256) (recorded \(digest.sha256))")
                     if d != digest { verifyFailure = "\(r.sourceName): backup file hash does not match the record"; hardStop = true; break }
                     try backup.validate(root: ctx.root)

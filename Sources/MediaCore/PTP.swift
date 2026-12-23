@@ -86,6 +86,24 @@ extension PTP {
         command(code: opGetObjectInfo, params: [handle])
     }
 
+    public static let opGetObject: UInt16 = 0x1009
+
+    public static func getObject(_ handle: UInt32) -> Data {
+        command(code: opGetObject, params: [handle])
+    }
+
+    /// File bytes from a GetObject data phase. The size must equal the ObjectInfo size;
+    /// a data container header is removed only when that is what makes the size match.
+    public static func objectPayload(_ data: Data, expected: Int64) throws -> Data {
+        if Int64(data.count) == expected { return Data(data) }
+        let head = [UInt8](data.prefix(12))
+        if head.count == 12, Int64(data.count) == expected + 12, Int64(read32(head, 0)) == Int64(data.count),
+           read16(head, 4) == typeData {
+            return Data(data.dropFirst(12))
+        }
+        throw ParseError.lengthMismatch(declared: Int(expected), actual: data.count)
+    }
+
     public static func parseObjectInfo(_ data: Data) throws -> PTPObjectInfo {
         let bytes = [UInt8](data)
         var o = 0

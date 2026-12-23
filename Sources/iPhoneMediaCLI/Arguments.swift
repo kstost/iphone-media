@@ -102,7 +102,7 @@ enum Arguments {
       --discovery-timeout <s>   Device discovery time (default 30).
       --session-timeout <s>     Session open time (default 60).
       -h, --help                Show this help.
-      -v, --version             Print the version (e.g. iphone-media 0.2.0 (build 4)).
+      -v, --version             Print the version (e.g. iphone-media 0.3.0 (build 5)).
 
     ────────────────────────────────────────────────────────────────────────
     SELECTION OPTIONS (list / plan / copy / move — by group of related files, combinable)
@@ -150,9 +150,13 @@ enum Arguments {
         first and copies/deletes only after it passes; if it fails, move stops without
         copying anything (use copy to back up without deleting). delete stops as well.
         (The iPhone is queried once per file: about 4 minutes for ~18,700 objects.)
-        .DAT files, which ImageCaptureCore never exposes, are left out of this match,
-        listed in the output, and never deleted.
-      • Backup re-hash matches the record, and the device did not store the file under a
+        Small companion files (e.g. an edit .AAE or a .DAT) that the iPhone lists but ImageCaptureCore
+        does not deliver are copied directly over PTP, always first and whatever selection
+        options are used; they and files related to them by
+        name stay on the iPhone. A missing photo or video fails the check.
+        If it is unknown which photo or video such a file belongs to, nothing is deleted
+        unless that file is backed up in the same run.
+      • Backup re-hash (read from the disk, not memory) matches the record, and the device did not store the file under a
         different name or format
       • Right before deleting, the group's members in the iPhone's latest catalog match the
         plan (a late-arriving MOV/AAE blocks the group)

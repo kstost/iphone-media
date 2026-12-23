@@ -443,6 +443,69 @@ final class WorkflowTests: XCTestCase {
         XCTAssertEqual(m.approvals.count, 1, "승인 기록은 한 번")
     }
 
+    /// ImageCaptureCore가 전달하지 않은 AAE는 백업하고, 이름이 관련된 MOV는 남기고, 나머지는 옮긴다.
+    func testMoveEachBacksUpDeviceOnlyCompanionAndKeepsRelatedVideo() async throws {
+        for (directCopyWorks, trust) in [(true, true), (true, false), (false, true)] {
+            let folder = ["DCIM", "202612_a"]
+            let aae = CatalogScan.deviceOnlyFile(.init(handle: 194, path: "DCIM/202612_a/SASYO2694.AAE", size: 7), generation: "s1")
+            let s = Scenario(files: [
+                SourceFile(handle: "s1#1", name: "SASY2694.MOV", folderPath: folder, size: 30, ptpObjectHandle: 193),
+                SourceFile(handle: "s1#2", name: "IMG_0475.DNG", folderPath: folder, size: 20, ptpObjectHandle: 191),
+                aae,
+            ], contents: ["s1#1": Data(count: 30), "s1#2": Data(count: 20)]
+                .merging(directCopyWorks ? [aae.handle: Data(count: 7)] : [:]) { a, _ in a })
+            var o = s.options("move")
+            o.autoDeleteDeviceID = s.device.shortID
+            o.each = true
+            o.trustTransfer = trust
+            o.filter.smallestFirst = true
+            let code = await s.app.run(o)
+            XCTAssertEqual(code, directCopyWorks ? .success : .transfer, s.output.all)
+            XCTAssertEqual(s.session.deleteCalls, [["s1#2"]], s.output.all)
+            let records = try s.store(s.runIDs[0]).manifest.records
+            func state(_ name: String) -> RecordState? { records.first { $0.sourceName == name }?.state }
+            XCTAssertEqual(state("SASYO2694.AAE"), directCopyWorks ? .committed : .copyFailed)
+            XCTAssertEqual(state("SASY2694.MOV"), .committed)
+            XCTAssertEqual(state("IMG_0475.DNG"), .deleted)
+        }
+    }
+
+    /// 관련 원본을 알 수 없는 미전달 파일은 선택 조건과 무관하게 먼저 백업하고, 백업하지 못하면 아무것도 지우지 않는다.
+    func testUnrelatedDeviceOnlyFileMustBeBackedUpBeforeAnyDeletion() async throws {
+        for (each, works) in [(true, true), (true, false), (false, true), (false, false)] {
+            let folder = ["DCIM", "202612_a"]
+            let dat = CatalogScan.deviceOnlyFile(.init(handle: 50, path: "DCIM/202612_a/UNKNOWN.DAT", size: 7), generation: "s1")
+            let s = Scenario(files: [
+                SourceFile(handle: "s1#1", name: "IMG_0475.DNG", folderPath: folder, size: 20, ptpObjectHandle: 191),
+                SourceFile(handle: "s1#2", name: "IMG_0476.DNG", folderPath: folder, size: 30, ptpObjectHandle: 192),
+                dat,
+            ], contents: ["s1#1": Data(count: 20), "s1#2": Data(count: 30)]
+                .merging(works ? [dat.handle: Data(count: 7)] : [:]) { a, _ in a })
+            var o = s.options("move")
+            o.autoDeleteDeviceID = s.device.shortID
+            o.each = each
+            o.filter.smallestFirst = true
+            o.filter.limit = 1
+            let code = await s.app.run(o)
+            XCTAssertEqual(s.session.events.first, "dl:\(dat.handle)")
+            XCTAssertFalse(s.session.events.contains("dl:s1#2"), "선택하지 않은 사진은 복사하지 않음")
+            XCTAssertEqual(code == .success, works, s.output.all)
+            XCTAssertEqual(s.session.deleteCalls, works ? [["s1#1"]] : [], s.output.all)
+        }
+    }
+
+    func testDeleteFromRunRefusesWhenUnrelatedDeviceOnlyFileIsNotInRun() async throws {
+        let s = Scenario()
+        _ = await s.app.run(s.options("copy"))
+        s.session.files.append(CatalogScan.deviceOnlyFile(.init(handle: 50, path: "DCIM/100APPLE/UNKNOWN.DAT", size: 7), generation: "s1"))
+        var o = s.options("delete", run: s.runIDs[0])
+        o.autoDeleteDeviceID = s.device.shortID
+        let code = await s.app.run(o)
+        XCTAssertEqual(code, .deletion, s.output.all)
+        XCTAssertTrue(s.session.deleteCalls.isEmpty)
+        XCTAssertTrue(s.output.all.contains("UNKNOWN.DAT"))
+    }
+
     func testWholeGroupRemovalReusesOtherGroupsAndCountsEvents() async {
         for each in [true, false] {
             let s = Scenario()

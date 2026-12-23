@@ -185,8 +185,12 @@ final class CatalogScanTests: XCTestCase {
             infoCalls.append(handle)
             afterInfo?(handle)
             if handle == 8 { return item("DCIM", 0, folder: true) }
-            return item(datHandles.contains(handle) ? "\(handle).DAT" : String(handle), 8)
+            return item(names[handle] ?? (datHandles.contains(handle) ? "\(handle).DAT" : String(handle)), 8)
         }
+
+        var names: [UInt32: String] = [:]
+        var deviceOnly: [CatalogReconciler.DeviceFile] = []
+        func assignDeviceOnly(_ files: [CatalogReconciler.DeviceFile]) { deviceOnly = files }
 
         var datHandles: Set<UInt32> = []
         var assigned: [String: UInt32] = [:]
@@ -306,30 +310,72 @@ final class CatalogScanTests: XCTestCase {
         XCTAssertTrue(reason.contains("deadline"), reason)
     }
 
-    // User decision: .DAT files (not exposed by ImageCaptureCore) are left out of the match.
-    @MainActor func testDATFileOnDeviceIsReportedButNotRequired() async {
-        let s = Source()
-        s.handles = [1, 2, 3]
-        s.datHandles = [3]
-        var messages: [String] = []
-        let result = await CatalogScan.check(s, mode: .verify, deadline: Date().addingTimeInterval(5)) { messages.append($0) }
-        XCTAssertEqual(result, .certified(2))
-        XCTAssertTrue(messages.contains { $0.contains("DCIM/3.DAT") && $0.contains("Not matched") }, "\(messages)")
-        XCTAssertEqual(s.assigned.count, 2)
+    // Seen on a real iPhone: 438 of 440 files delivered, two edit .AAE files never.
+    @MainActor func testUndeliveredCompanionComesFromDeviceList() async {
+        func source(_ missing: String) -> Source {
+            let s = Source()
+            s.handles = [1, 2, 3]
+            s.names = [3: missing]
+            return s
+        }
+        for mode in [CatalogScan.Mode.verify, .deferred(1)] {
+            let s = source("SASYO2694.AAE")
+            var messages: [String] = []
+            let result = await CatalogScan.check(s, mode: mode, deadline: Date().addingTimeInterval(20), settle: 0.5) { messages.append($0) }
+            XCTAssertEqual(result, .certified(3))
+            XCTAssertEqual(s.deviceOnly.map(\.path), ["DCIM/SASYO2694.AAE"])
+            XCTAssertEqual(s.deviceOnly.map(\.handle), [3])
+            XCTAssertEqual(s.assigned.count, 2)
+            XCTAssertTrue(messages.contains { $0.contains("copied directly over PTP") }, "\(messages)")
+        }
 
-        // A .DAT that ImageCaptureCore does expose is matched and gets its device ID.
+        // copy: finds the file too, but never certifies.
+        let c = source("SASYO2694.AAE")
+        let copied = await CatalogScan.check(c, mode: .copyOnly, deadline: Date().addingTimeInterval(20), settle: 0.5)
+        guard case .uncertified = copied else { return XCTFail("copy must not certify") }
+        XCTAssertEqual(c.deviceOnly.count, 1)
+
+        // A missing photo or video is still an incomplete catalog.
+        let m = source("SASY2694.MOV")
+        let blocked = await CatalogScan.check(m, mode: .verify, deadline: Date().addingTimeInterval(3), settle: 0.5)
+        guard case .uncertified = blocked else { return XCTFail("Missing media must not certify") }
+        XCTAssertTrue(m.deviceOnly.isEmpty)
+    }
+
+    func testMergePrefersDeliveredItemAndKeepsKnownObjectID() {
+        let known = CatalogScan.deviceOnlyFile(.init(handle: 196, path: "DCIM/202612_a/RKWQO9736.AAE", size: 695), generation: "g")
+        XCTAssertEqual(known.name, "RKWQO9736.AAE")
+        XCTAssertEqual(known.folderPath, ["DCIM", "202612_a"])
+        XCTAssertEqual(CatalogScan.merge(received: [], deviceOnly: [known]), [known])
+        let late = SourceFile(handle: "g#9", name: known.name, folderPath: known.folderPath, size: 695)
+        let merged = CatalogScan.merge(received: [late], deviceOnly: [known])
+        XCTAssertEqual(merged.map(\.handle), ["g#9"])
+        XCTAssertEqual(merged[0].ptpObjectHandle, 196)
+        XCTAssertFalse(merged[0].isDeviceOnly)
+    }
+
+    func testObjectPayloadRequiresExactSize() throws {
+        let body = Data((0..<20).map { UInt8($0) })
+        XCTAssertEqual(try PTP.objectPayload(body, expected: 20), body)
+        var framed = Data()
+        PTP.append32(&framed, 32); PTP.append16(&framed, PTP.typeData)
+        PTP.append16(&framed, PTP.opGetObject); PTP.append32(&framed, 7)
+        framed += body
+        XCTAssertEqual(try PTP.objectPayload(framed, expected: 20), body)
+        XCTAssertThrowsError(try PTP.objectPayload(body, expected: 19))
+        XCTAssertThrowsError(try PTP.objectPayload(body + body.prefix(12), expected: 20))
+    }
+
+    // .DAT files are not skipped: undelivered ones are copied directly, delivered ones matched.
+    @MainActor func testUndeliveredDATIsCopiedDirectlyLikeAnyCompanion() async {
         let t = Source()
         t.handles = [1, 2, 3, 4]
         t.datHandles = [3, 4]
         t.files["DCIM/3.DAT"] = 42
-        messages = []
-        let exposed = await CatalogScan.check(t, mode: .verify, deadline: Date().addingTimeInterval(5)) { messages.append($0) }
-        XCTAssertEqual(exposed, .certified(3))
+        let result = await CatalogScan.check(t, mode: .verify, deadline: Date().addingTimeInterval(10), settle: 0.5)
+        XCTAssertEqual(result, .certified(4))
         XCTAssertEqual(t.assigned["DCIM/3.DAT"], 3)
-        XCTAssertTrue(messages.contains { $0.contains("DCIM/4.DAT") && $0.contains("Not matched") }, "\(messages)")
-        XCTAssertFalse(messages.contains { $0.contains("DCIM/3.DAT") && $0.contains("Not matched") })
-        XCTAssertTrue(CatalogScan.ignoredInMatch("DCIM/A/STYEA1697.DAT"))
-        XCTAssertFalse(CatalogScan.ignoredInMatch("DCIM/A/IMG_1.MOV"))
+        XCTAssertEqual(t.deviceOnly.map(\.path), ["DCIM/4.DAT"])
     }
 
     @MainActor func testExpiredDeadlineOrStalePlanSkipsAllQueries() async {

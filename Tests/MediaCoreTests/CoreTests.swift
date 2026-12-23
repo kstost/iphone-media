@@ -62,6 +62,23 @@ final class CatalogTests: XCTestCase {
         XCTAssertEqual(MediaCatalog.normalizedStem("IMG_E0042.JPG"), "IMG_0042")
         XCTAssertEqual(MediaCatalog.normalizedStem("img_o0042.aae"), "IMG_0042")
         XCTAssertEqual(MediaCatalog.normalizedStem("IMG_EXTRA.JPG"), "IMG_EXTRA")
+        XCTAssertEqual(MediaCatalog.normalizedStem("SASYO2694.AAE"), "SASY2694")
+        XCTAssertEqual(MediaCatalog.normalizedStem("SASY2694.MOV"), "SASY2694")
+        XCTAssertEqual(MediaCatalog.normalizedStem("STYEA1697.DAT"), "STYE1697")
+        XCTAssertEqual(MediaCatalog.normalizedStem("IMG_A0042.DAT"), "IMG_0042")
+    }
+
+    func testDigestFromDiskMatchesAndKeepsUnsyncedData() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("im-disk-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let data = Data((0..<5_000_001).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        try data.write(to: url) // not synced
+        let digest = try IntegrityVerifier.digestFile(at: url, expectedBytes: 5_000_001, fromDisk: true)
+        XCTAssertEqual(digest.sha256, SHA256Hasher.hex(of: data))
+        XCTAssertEqual(try IntegrityVerifier.digestFile(at: url), digest)
+        let fd = open(url.path, O_RDONLY)
+        defer { close(fd) }
+        XCTAssertTrue(Posix.dropCachedPages(fd: fd, size: Int64(data.count)))
     }
 
     func testUnknownSizeBlocksDeletion() {

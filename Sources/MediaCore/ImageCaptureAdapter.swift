@@ -149,6 +149,17 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
         }
     }
 
+    /// Files listed by the iPhone but not delivered by ImageCaptureCore, keyed by session handle.
+    private var deviceOnly: [String: SourceFile] = [:]
+
+    func assignDeviceOnly(_ files: [CatalogReconciler.DeviceFile]) {
+        deviceOnly = [:]
+        for file in files {
+            let item = CatalogScan.deviceOnlyFile(file, generation: generation)
+            deviceOnly[item.handle] = item
+        }
+    }
+
     let camera: ICCameraDevice
     let device: DeviceInfo
     let generation = UUID().uuidString.prefix(8).lowercased() + ""
@@ -248,10 +259,10 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
             progress?("  Catalog: \(catalogCertificationNote)")
         }
 
-        guard let items = camera.mediaFiles else {
+        guard camera.mediaFiles != nil else {
             throw MediaError.catalog("mediaFiles is still nil after the completion event")
         }
-        let snapshot = buildSnapshot(items)
+        let snapshot = try currentCatalog()
         snapshotTaken = true
         return snapshot
     }
@@ -375,7 +386,7 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
     func currentCatalog() throws -> [SourceFile] {
         guard isConnected else { throw MediaError.device("Disconnected") }
         guard let items = camera.mediaFiles else { throw MediaError.catalog("Cannot read current mediaFiles") }
-        return buildSnapshot(items)
+        return CatalogScan.merge(received: buildSnapshot(items), deviceOnly: Array(deviceOnly.values))
     }
 
     private func handle(for file: ICCameraFile) -> String {
@@ -405,6 +416,17 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
         }
         let extraSet = Set(extra.map { ObjectIdentifier($0) })
         primary += extra
+        // mediaFiles holds only photos and videos. A companion file that is not linked to one
+        // (e.g. an edit .AAE) can appear only in the folder tree. Compare by path as well, in
+        // case the tree uses different objects for the same files.
+        func path(_ f: ICCameraFile) -> String {
+            CatalogReconciler.norm((folderPath(of: f) + [f.name ?? ""]).joined(separator: "/"))
+        }
+        let unlinked = allReceivedItems().compactMap { $0 as? ICCameraFile }.filter { !seen.contains(ObjectIdentifier($0)) }
+        if !unlinked.isEmpty {
+            var paths = Set(primary.map(path))
+            for f in unlinked where paths.insert(path(f)).inserted { primary.append(f) }
+        }
         return primary.map { f in
             let h = handle(for: f)
             return SourceFile(
@@ -446,6 +468,9 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
     // MARK: 다운로드
 
     func download(handle: String, to directory: URL, noProgressTimeout: TimeInterval) async throws -> String {
+        if let item = deviceOnly[handle] {
+            return try await downloadDirectly(item, to: directory, timeout: noProgressTimeout)
+        }
         let f = try file(handle)
         guard isConnected else { throw MediaError.device("Disconnected") }
         let options: [ICDownloadOption: Any] = [
@@ -492,6 +517,27 @@ final class ImageCaptureSession: NSObject, CameraReading, CameraDeleting, ICCame
                 }
             }
         }
+    }
+
+    /// Copies a file ImageCaptureCore does not deliver, with a read-only PTP GetObject.
+    private func downloadDirectly(_ item: SourceFile, to directory: URL, timeout: TimeInterval) async throws -> String {
+        guard isConnected else { throw MediaError.device("Disconnected") }
+        guard let id = item.ptpObjectHandle, let size = item.size else {
+            throw MediaError.catalog("Missing PTP object ID or size: \(item.name)")
+        }
+        try Posix.validateComponent(item.name)
+        // Object IDs can be reused: confirm this ID still names the same file.
+        let info = try await deviceObjectInfo(id)
+        guard CatalogReconciler.norm(info.filename) == CatalogReconciler.norm(item.name), info.knownSize == size else {
+            throw MediaError.catalog("PTP object \(id) is no longer \(item.name)")
+        }
+        let (response, data) = try await sendPTP(code: PTP.opGetObject, params: [id], timeout: timeout)
+        if let response, response != PTP.responseOK {
+            throw MediaError.transfer("PTP GetObject \(item.name): \(PTP.hex(response)) \(PTP.responseNames[response] ?? "")")
+        }
+        let payload = try PTP.objectPayload(data, expected: size)
+        try payload.write(to: directory.appendingPathComponent(item.name), options: .withoutOverwriting)
+        return item.name
     }
 
     nonisolated static func directoryBytes(_ dir: URL) -> Int64 {

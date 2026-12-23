@@ -73,6 +73,29 @@ enum Posix {
         }
     }
 
+    /// 파일의 캐시된 페이지를 버려 다음 읽기가 저장 장치에서 이루어지게 한다. 내용은 바꾸지 않는다.
+    /// 아직 기록되지 않은 페이지는 버리지 않고 먼저 기록한다(fsync, MS_SYNC).
+    /// 드라이브 내부 캐시까지는 제어하지 못한다. 실패하면 false(읽기 자체는 계속 가능).
+    static func dropCachedPages(fd: Int32, size: Int64) -> Bool {
+        guard fsync(fd) == 0 else { return false }
+        #if canImport(Darwin)
+        // F_NOCACHE alone still returns pages that are already cached, so invalidate them first.
+        var ok = fcntl(fd, F_NOCACHE, 1) != -1
+        let window: Int64 = 1 << 30
+        var offset: Int64 = 0
+        while offset < size {
+            let length = Int(min(window, size - offset))
+            guard let map = mmap(nil, length, PROT_READ, MAP_SHARED, fd, off_t(offset)), map != MAP_FAILED else { return false }
+            if msync(map, length, MS_SYNC | MS_INVALIDATE) != 0 { ok = false }
+            munmap(map, length)
+            offset += Int64(length)
+        }
+        return ok
+        #else
+        return posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0
+        #endif
+    }
+
     /// 덮어쓰지 않는 원자적 이동. Darwin은 renamex_np(RENAME_EXCL),
     /// 지원하지 않으면 hard link + unlink(링크 생성 자체가 no-clobber)로 대체한다.
     static func moveNoClobber(from src: URL, to dst: URL) throws {

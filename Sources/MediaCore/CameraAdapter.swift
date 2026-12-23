@@ -77,7 +77,8 @@ public protocol CameraDeleting: AnyObject {
 
 public typealias CameraSession = CameraReading & CameraDeleting
 
-/// Read-only raw PTP access for diagnostics (`ptp-info`). Never used for transfer or deletion.
+/// Read-only raw PTP access: diagnostics (`ptp-info`) and copying files ImageCaptureCore does
+/// not deliver. Never used for deletion.
 @MainActor
 public protocol PTPProbing: AnyObject {
     /// Waits for the content-catalog completion event only (no reconciliation).
